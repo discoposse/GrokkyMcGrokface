@@ -1,0 +1,239 @@
+#!/usr/bin/env node
+// grokface host bridge. Owns the USB serial port to the ESP32-S3 face.
+//
+//   grokface <state> [text...] [--progress N] [--ttl SECONDS]
+//   grokface ping | brightness <0-255> | demo [--delay S] | raw '<json>'
+//   grokface serve [--http-port 8787]        (POST /status on 127.0.0.1)
+//
+// When `serve` is running, CLI calls go through it. Otherwise the CLI opens the port directly.
+'use strict';
+const http = require('http');
+
+const VID = '303a';
+const PID = '1001';
+const HTTP_HOST = '127.0.0.1';
+const DEFAULT_HTTP_PORT = Number(process.env.GROKFACE_HTTP_PORT) || 8787;
+const STATES = ['idle', 'thinking', 'working', 'waiting_on_you', 'done', 'error', 'sleeping', 'celebrate'];
+const ALIASES = { waiting: 'waiting_on_you', sleep: 'sleeping', happy: 'done', nice: 'celebrate', react: 'celebrate' };
+
+function usage(code = 0) {
+  console.log(`usage:
+  grokface <state> [text...] [--progress N] [--ttl SECONDS] [--port PATH] [--direct]
+      states: ${STATES.join(', ')}
+  grokface ping
+  grokface brightness <0-255>
+  grokface raw '<json line>'
+  grokface demo [--delay SECONDS]
+  grokface serve [--http-port ${DEFAULT_HTTP_PORT}] [--port PATH]
+  grokface list`);
+  process.exit(code);
+}
+
+function parseArgs(argv) {
+  const opts = { _: [] };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--direct') opts.direct = true;
+    else if (a === '-h' || a === '--help') opts.help = true;
+    else if (a.startsWith('--')) {
+      const eq = a.indexOf('=');
+      if (eq > 0) opts[a.slice(2, eq)] = a.slice(eq + 1);
+      else opts[a.slice(2)] = argv[++i];
+    } else opts._.push(a);
+  }
+  return opts;
+}
+
+function serialLib() {
+  try { return require('serialport'); }
+  catch (e) {
+    console.error('serialport module missing. Run: (cd host && npm install)');
+    process.exit(2);
+  }
+}
+
+async function findPort(explicit) {
+  if (explicit) return explicit;
+  if (process.env.GROKFACE_PORT) return process.env.GROKFACE_PORT;
+  const { SerialPort } = serialLib();
+  const ports = await SerialPort.list();
+  const p = ports.find(x => (x.vendorId || '').toLowerCase() === VID && (x.productId || '').toLowerCase() === PID);
+  if (!p) throw new Error('No ESP32-S3 (USB 303A:1001) found. Is the face plugged in?');
+  return p.path.replace('/dev/tty.', '/dev/cu.');
+}
+
+class Device {
+  constructor(path) { this.path = path; this.waiters = []; this.queue = Promise.resolve(); this.pending = null; }
+
+  open() {
+    const { SerialPort, ReadlineParser } = serialLib();
+    return new Promise((resolve, reject) => {
+      this.port = new SerialPort({ path: this.path, baudRate: 115200, autoOpen: false, hupcl: false });
+      this.port.open(err => {
+        if (err) return reject(err);
+        const parser = this.port.pipe(new ReadlineParser({ delimiter: '\n' }));
+        parser.on('data', l => this._line(String(l).trim()));
+        this.port.on('close', () => { this.closed = true; });
+        this.port.on('error', () => { this.closed = true; });
+        resolve(this);
+      });
+    });
+  }
+
+  get isOpen() { return this.port && this.port.isOpen && !this.closed; }
+
+  _line(l) {
+    if (!l) return;
+    if (process.env.GROKFACE_DEBUG) console.error('[device]', l);
+    let msg;
+    try { msg = JSON.parse(l); } catch { return; }
+    if (msg.hello) {
+      // Board (re)booted. Re-send whatever we were waiting on.
+      if (this.pending) setTimeout(() => this.isOpen && this.port.write(this.pending), 60);
+      return;
+    }
+    const w = this.waiters.shift();
+    if (w) w(msg);
+  }
+
+  send(obj, timeoutMs = 4000) {
+    const run = () => this._send(obj, timeoutMs);
+    const p = this.queue.then(run, run);
+    this.queue = p.catch(() => {});
+    return p;
+  }
+
+  _send(obj, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      const line = JSON.stringify(obj) + '\n';
+      let done = false;
+      const fn = msg => { if (done) return; done = true; clearTimeout(t); this.pending = null; resolve(msg); };
+      const t = setTimeout(() => {
+        if (done) return; done = true; this.pending = null;
+        const i = this.waiters.indexOf(fn); if (i >= 0) this.waiters.splice(i, 1);
+        reject(new Error('timeout waiting for ack from device'));
+      }, timeoutMs);
+      this.waiters.push(fn);
+      this.pending = line;
+      this.port.write(line, err => { if (err && !done) { done = true; clearTimeout(t); reject(err); } });
+    });
+  }
+
+  close() { return new Promise(r => (this.isOpen ? this.port.close(() => r()) : r())); }
+}
+
+function buildMessage(opts) {
+  const [cmd, ...rest] = opts._;
+  if (cmd === 'ping') return { cmd: 'ping' };
+  if (cmd === 'brightness') return { cmd: 'brightness', value: Number(rest[0]) };
+  if (cmd === 'raw') return JSON.parse(rest.join(' '));
+  if (cmd === 'react' && rest[0] === 'nice') rest.shift();
+  const state = ALIASES[cmd] || cmd;
+  if (!STATES.includes(state)) { console.error(`unknown state "${cmd}"`); usage(1); }
+  const msg = { state };
+  if (rest.length) msg.text = rest.join(' ');
+  if (opts.progress !== undefined) msg.progress = Number(opts.progress);
+  if (opts.ttl !== undefined) msg.ttl = Number(opts.ttl);
+  return msg;
+}
+
+function postToServer(msg, port, timeoutMs = 6000) {
+  return new Promise((resolve, reject) => {
+    const body = JSON.stringify(msg);
+    const req = http.request({ host: HTTP_HOST, port, path: '/status', method: 'POST',
+      headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) }, timeout: timeoutMs }, res => {
+      let data = '';
+      res.on('data', c => (data += c));
+      res.on('end', () => { try { resolve(JSON.parse(data)); } catch { reject(new Error('bad server reply')); } });
+    });
+    req.on('timeout', () => req.destroy(new Error('server timeout')));
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+async function sendOnce(msg, opts) {
+  if (!opts.direct) {
+    try { return await postToServer(msg, Number(opts['http-port']) || DEFAULT_HTTP_PORT); }
+    catch (e) { if (e.code !== 'ECONNREFUSED') throw e; }
+  }
+  const dev = new Device(await findPort(opts.port));
+  await dev.open();
+  try { return await dev.send(msg); }
+  finally { await dev.close(); }
+}
+
+async function serve(opts) {
+  const httpPort = Number(opts['http-port']) || DEFAULT_HTTP_PORT;
+  let dev = null;
+  async function device() {
+    if (dev && dev.isOpen) return dev;
+    dev = new Device(await findPort(opts.port));
+    await dev.open();
+    console.log(`[grokface] serial open ${dev.path}`);
+    return dev;
+  }
+  const json = (res, code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj) + '\n'); };
+  const server = http.createServer((req, res) => {
+    if (req.method === 'GET' && req.url === '/health') return json(res, 200, { ok: true, port: dev && dev.isOpen ? dev.path : null });
+    if (req.method !== 'POST' || req.url !== '/status') return json(res, 404, { ok: false, err: 'not_found' });
+    let body = '';
+    req.on('data', c => { body += c; if (body.length > 4096) req.destroy(); });
+    req.on('end', async () => {
+      let msg;
+      try { msg = JSON.parse(body); } catch { return json(res, 400, { ok: false, err: 'bad_json' }); }
+      if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return json(res, 400, { ok: false, err: 'not_object' });
+      try { json(res, 200, await (await device()).send(msg)); }
+      catch (e) { if (dev) { await dev.close().catch(() => {}); dev = null; } json(res, 502, { ok: false, err: e.message }); }
+    });
+  });
+  server.listen(httpPort, HTTP_HOST, () => console.log(`[grokface] listening on http://${HTTP_HOST}:${httpPort}/status`));
+  try { await device(); } catch (e) { console.error(`[grokface] ${e.message} (will retry on next request)`); }
+  const shutdown = async () => { server.close(); if (dev) await dev.close(); process.exit(0); };
+  process.on('SIGINT', shutdown); process.on('SIGTERM', shutdown);
+}
+
+async function demo(opts) {
+  const delay = (Number(opts.delay) || 3) * 1000;
+  const steps = [
+    { state: 'idle' },
+    { state: 'thinking', text: 'Reading the brief' },
+    { state: 'working', text: 'Drafting the brief', progress: 40 },
+    { state: 'waiting_on_you', text: 'Need your OK on the draft' },
+    { state: 'done', text: 'Brief sent to Asana' },
+    { state: 'error', text: 'Calendar sync failed' },
+    { state: 'sleeping' },
+    { state: 'idle' },
+  ];
+  let failed = 0;
+  for (const s of steps) {
+    try {
+      const ack = await sendOnce(s, opts);
+      console.log(`${s.state.padEnd(15)} -> ${JSON.stringify(ack)}`);
+      if (!ack.ok) failed++;
+    } catch (e) { console.log(`${s.state.padEnd(15)} -> ERROR ${e.message}`); failed++; }
+    await new Promise(r => setTimeout(r, delay));
+  }
+  process.exit(failed ? 1 : 0);
+}
+
+(async () => {
+  const opts = parseArgs(process.argv.slice(2));
+  const cmd = opts._[0];
+  if (!cmd || opts.help) usage(cmd ? 0 : 1);
+  try {
+    if (cmd === 'serve') return await serve(opts);
+    if (cmd === 'demo') return await demo(opts);
+    if (cmd === 'list') {
+      const { SerialPort } = serialLib();
+      for (const p of await SerialPort.list()) console.log(p.path, p.vendorId || '', p.productId || '', p.manufacturer || '');
+      return;
+    }
+    const ack = await sendOnce(buildMessage(opts), opts);
+    console.log(JSON.stringify(ack));
+    process.exit(ack && ack.ok ? 0 : 1);
+  } catch (e) {
+    console.error(`grokface: ${e.message}`);
+    process.exit(1);
+  }
+})();

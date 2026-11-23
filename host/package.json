@@ -1,0 +1,10 @@
+{
+  "name": "grokface-host",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Host bridge for the grokface ESP32 status face",
+  "bin": { "grokface": "./grokface" },
+  "dependencies": {
+    "serialport": "^12.0.0"
+  }
+}
