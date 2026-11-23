@@ -1,0 +1,61 @@
+Grokface remix, UGREEN adapter version with BOOT and PWR plungers (s145_ugreen_buttons)
+Based on "Working Macintosh Mini" by whosdadog (Thingiverse thing:7404989), CC BY-NC-SA. Non-commercial, credit whosdadog, share alike.
+This folder is separate from grokface-remix and grokface-remix-ugreen. Print this set, or one of the others, not a mix.
+The UGREEN adapter cradle, cord slot and screen window are unchanged. See README_grokface_ugreen.txt in the UGREEN folder for adapter and cable notes.
+
+What changed
+  Two printed plungers let you press the board's BOOT and PWR buttons from outside the closed case. RST has no plunger.
+  With the board mounted landscape, its side buttons face the TOP of the Mac. The plungers come out of the top, near the front behind the bezel.
+  The top is easy to reach on a desk, and nothing sits on the cable side.
+  Left to right facing the Mac:  BOOT (proud, in the middle)   PWR (recessed, on the right, in the right vent groove area)
+
+Where the button positions come from
+  Waveshare's 3D STEP for the ESP32-S3-LCD-1.69 has three identical TS24CA side-push tact switches on the board edge.
+  Each has a 2.0 x 1.0 mm actuator nub whose face sits 0.55 mm inside the PCB edge, in a notch of the PCB.
+  Button order VERIFIED on Eric's board. Holding it with USB on top and the face upright, the bottom edge reads
+  left to right: PWR (does nothing on USB power), BOOT (makes the face smile), RST (resets the board at once).
+  My first reading from the wiki photo had PWR and RST swapped, and this version corrects it.
+  In the closed case the board is turned 180 degrees (USB at the bottom, buttons on top), so from the front the plungers sit
+  BOOT at x=49.19 and PWR at x=58.10, both on y=-14.0. RST (x=40.28) has no hole and stays sealed inside.
+  The axis is 0.5 mm behind the nub centre so the pocket stays off the front face.
+  A 3.6 mm stem still covers the whole nub, even with the board 0.3 mm off.
+  The PWR hole lands on the right vent groove, so a 2.75 mm radius collar fills the groove around it.
+
+Firmware note: in the closed case USB is at the bottom, so the face needs LCD_ORIENTATION 0x68 (USB bottom) rather than 0xA8 (USB top).
+
+Files
+- Mac_Mini_grokface_s145_ugreen_buttons.stl   CHANGED. Body with two 3.9 mm guide holes through the top, a 6.0 mm pocket under the ceiling for each flange,
+                                              and a small collar that fills the right vent groove around the PWR hole.
+- Plunger_BOOT_s145_ugreen_buttons.stl        NEW. 3.6 mm stem, 5.6 mm flange, 7.76 mm long. Stands 1.0 mm proud of the case top when resting.
+- Plunger_PWR_s145_ugreen_buttons.stl         NEW. Same, 6.26 mm long. Rests 0.5 mm BELOW the case top, so you need a pen tip. Harder to hit by accident.
+- Front_Plate_grokface_plain_s145_ugreen.stl, Front_Plate_grokface_LED_s145_ugreen.stl, Carrier_grokface_169_s145_ugreen.stl
+                                              UNCHANGED, copied from the UGREEN set so this folder is complete. Print one plate.
+- preview_*.png, check_buttons_results.txt, check_ugreen_results.txt   section views and check output.
+
+Print settings
+  Body, plate and carrier as before.
+  Plungers: 0.2 mm layers, 4 walls, high infill, PETG or PLA. Print both on one plate.
+  Orientation: as exported. The knob end is on the bed, the tip points up, and no supports are needed because the flange is a 45 degree cone.
+  The bed contact is only 3 mm across, so add a 5 mm brim.
+  The stem is 3.6 mm in a 3.9 mm hole (0.3 mm diametral clearance). If your printer runs tight, scale the plungers to 98 percent in X and Y.
+
+Assembly order (plungers go in from inside, so they go in first)
+  1. Turn the body upside down on the bench. Push each plunger, stem end first, up through its pocket and hole from inside until the flange seats.
+     The flange cannot pass the hole, so the plunger stays captive. Each should slide freely with no catching. Upside down they stay seated at their stop.
+  2. Fit the adapter to the board, screw the board to the carrier, and plug in the cable as in the UGREEN README.
+  3. With the body still upside down, slide the carrier in from the front. At the stop the plunger tips clear the PCB edge by 0.34 mm. Do not force it.
+  4. Fit the front plate and the M2 x 6 screw as before.
+  5. Turn the Mac upright. Each plunger drops onto its switch.
+  6. Press BOOT with a finger. Press PWR with a pen tip.
+
+How it works
+  Gravity rests each plunger on its switch, so an upright Mac has no dead travel.
+  If you tip it, the plunger lifts until the flange stops at the hole edge, leaving 0.9 mm between tip and nub.
+  Fully pressed, the plunger moves 0.4 mm beyond the contact point. The switch housing is more than 1 mm further down, so it cannot bottom out first.
+
+Risks to check
+  - Button order is verified on the real board. Positions still come from Waveshare's model, so check the plunger alignment on the first print.
+  - The 0.4 mm switch stroke is assumed. The design allows 1.1 mm before the housing.
+  - The pocket leaves a 0.7 mm wall to the front face of the body. Use 4 walls so that wall prints solid.
+  - The plunger guide is about 3 mm long. If a plunger sticks, sand the stem or open the hole to 4.0 mm with a drill.
+  - Print the plungers first and test fit them in the printed body before you print the carrier and plate.

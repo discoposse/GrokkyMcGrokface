@@ -1,0 +1,71 @@
+  center_mass = integrated[1:4] / volume
+== 1. alignment of each plunger with its switch actuator (assembly frame, mm)
+ BOOT: nub centre (49.19,-14.50) nub 2.00 x 1.00; plunger axis (49.19,-14.00)
+  PASS BOOT x offset to nub centre 0.000 mm
+  PASS BOOT y offset to nub centre -0.500 mm (designed +-0.5, back-shifted)
+  PASS BOOT farthest nub corner 1.33 mm from axis, stem radius 1.80: tip covers the whole nub with 0.47 mm spare
+  PASS BOOT nub still covered with the board 0.3 mm off in x and y (worst corner 1.76 < 1.80)
+  PASS BOOT tip to switch with the flange at the hole-edge stop: 0.900 mm (spec 0.5 to 1.0)
+   guide hole radius 1.946 to 1.950 (stem 1.80)
+  PASS BOOT guide hole 3.90 mm vs stem 3.60: 0.30 mm diametral clearance
+ PWR: nub centre (58.10,-14.50) nub 2.00 x 1.00; plunger axis (58.10,-14.00)
+  PASS PWR x offset to nub centre 0.000 mm
+  PASS PWR y offset to nub centre -0.500 mm (designed +-0.5, back-shifted)
+  PASS PWR farthest nub corner 1.33 mm from axis, stem radius 1.80: tip covers the whole nub with 0.47 mm spare
+  PASS PWR nub still covered with the board 0.3 mm off in x and y (worst corner 1.76 < 1.80)
+  PASS PWR tip to switch with the flange at the hole-edge stop: 0.900 mm (spec 0.5 to 1.0)
+   guide hole radius 1.946 to 1.950 (stem 1.80)
+  PASS PWR guide hole 3.90 mm vs stem 3.60: 0.30 mm diametral clearance
+== 2. interference at three poses (mm^3, want 0)
+  PASS stop (flange on hole edge)   BOOT: overlaps none
+  PASS stop (flange on hole edge)   PWR: overlaps none
+  PASS rest on switch               BOOT: overlaps none
+  PASS rest on switch               PWR: overlaps none
+  PASS fully pressed                BOOT: overlaps none
+  PASS fully pressed                PWR: overlaps none
+== 3. clearances (mm) at the stop pose / fully pressed
+ BOOT stop: {'body': np.float64(0.0), 'carrier': np.float64(2.065), 'plate': np.float64(1.454), 'adapter': np.float64(23.718), 'board (flange and stem)': np.float64(1.517)}
+  PASS BOOT stop: flange/stem to board 1.517 mm (want >= 0.2)
+  PASS BOOT stop: clear of carrier, plate and adapter
+ BOOT pressed: {'body': np.float64(0.146), 'carrier': np.float64(1.175), 'plate': np.float64(1.453), 'adapter': np.float64(22.418), 'board (flange and stem)': np.float64(0.543)}
+  PASS BOOT pressed: flange/stem to board 0.543 mm (want >= 0.2)
+  PASS BOOT pressed: clear of carrier, plate and adapter
+ PWR stop: {'body': np.float64(0.0), 'carrier': np.float64(2.067), 'plate': np.float64(1.455), 'adapter': np.float64(23.839), 'board (flange and stem)': np.float64(1.524)}
+  PASS PWR stop: flange/stem to board 1.524 mm (want >= 0.2)
+  PASS PWR stop: clear of carrier, plate and adapter
+ PWR pressed: {'body': np.float64(0.146), 'carrier': np.float64(1.144), 'plate': np.float64(1.455), 'adapter': np.float64(22.549), 'board (flange and stem)': np.float64(0.543)}
+  PASS PWR pressed: flange/stem to board 0.543 mm (want >= 0.2)
+  PASS PWR pressed: clear of carrier, plate and adapter
+== 3b. assembly: the board slides in from the front past the plungers held up at their stop
+  PASS BOOT: tip at the stop is 0.34 mm above the highest board point under it (PCB edge), so the board slides past
+  PASS PWR: tip at the stop is 0.31 mm above the highest board point under it (PCB edge), so the board slides past
+== 4. travel and cap height (mm above the case top, 64.53)
+ BOOT: stem top at stop +1.90, resting on switch +1.00, fully pressed +0.60
+  PASS BOOT free travel 0.9 mm plus 0.4 mm of switch stroke available
+  PASS BOOT switch housing is 1.1+ mm below the nub face, so the stem cannot bottom out on the housing before the switch actuates
+  PASS BOOT stays proud of the case when pressed (+0.60)
+ PWR: stem top at stop +0.40, resting on switch -0.50, fully pressed -0.90
+  PASS PWR free travel 0.9 mm plus 0.4 mm of switch stroke available
+  PASS PWR switch housing is 1.1+ mm below the nub face, so the stem cannot bottom out on the housing before the switch actuates
+  PASS PWR top is recessed 0.50 mm at rest, so it needs a pen tip
+== 5. retention
+  PASS BOOT: at the stop the cone is 1.950 mm radius where the hole is 1.950; the flange (r 2.8) cannot pass
+  PASS BOOT: stem keeps protruding at the stop; flange sits in the pocket (r 3.0) above the cavity ceiling
+  PASS PWR: at the stop the cone is 1.950 mm radius where the hole is 1.950; the flange (r 2.8) cannot pass
+  PASS PWR: stem keeps protruding at the stop; flange sits in the pocket (r 3.0) above the cavity ceiling
+== 6. existing features untouched (body_buttons vs body_ugreen)
+ removed 227.5 mm^3, bbox [[46.2, -17.0, 58.7], [61.1, -11.0, 64.5]]; added 2.2 mm^3, bbox [[55.4, -16.8, 63.5], [60.9, -11.3, 64.5]]
+  PASS removed material confined to the two plunger pockets and holes (front wall stays >= 0.3 mm)
+  PASS added material is only the small PWR collar in the vent groove
+  PASS Front_Plate_grokface_plain identical to the UGREEN set
+  PASS Front_Plate_grokface_LED identical to the UGREEN set
+  PASS Carrier_grokface_169 identical to the UGREEN set
+== 7. printability
+ BOOT: watertight=True extents=[5.6, 5.6, 7.76] bed contact dia 3.0 mm
+  PASS BOOT: no overhang steeper than 45 deg, so no supports (knob on the bed, tip up)
+ PWR: watertight=True extents=[5.6, 5.6, 6.26] bed contact dia 3.0 mm
+  PASS PWR: no overhang steeper than 45 deg, so no supports (knob on the bed, tip up)
+== 8. body still watertight: True
+  PASS body watertight
+
+OVERALL: ALL PASS

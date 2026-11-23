@@ -1,0 +1,33 @@
+== part overlaps (mm^3, want 0)
+ carrier∩body 0.0
+ plate∩body 0.0
+ led∩body 0.0
+ carrier∩plate 0.0  carrier∩led 0.0
+== adapter (body+collar) overlaps
+ adapter∩body 0.0
+ adapter∩plate 0.0
+ adapter∩led 0.0
+ adapter∩carrier 0.0
+ board pts inside adapter body+collar: 0
+== plug overlaps (board excluded: it sits in the receptacle)
+ plug∩body 0.0
+ plug∩plate 0.0
+ plug∩carrier 0.0
+== 22 mm cable boot + 4 mm cord
+ boot∩body 0.0
+ boot∩carrier 0.0
+ boot∩adapter 0.0
+== clearances (mm)
+ min adapter-body 4.973
+ min adapter-plate 1.094
+ min adapter-led 1.101
+ min adapter-carrier 0.2
+ min adapter-board 0.122
+ board pts inside body: 0
+ board pts inside plate: 0
+ board pts inside carrier: 0
+== printability
+ body: watertight=True winding=True vol=68887 bodies=1
+ plate: watertight=True winding=True vol=8579 bodies=1
+ led: watertight=True winding=True vol=8197 bodies=1
+ carrier: watertight=True winding=True vol=5453 bodies=1
