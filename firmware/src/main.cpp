@@ -413,7 +413,8 @@ static WifiPhase wfPhase = WF_OFF;
 static char wfSsid[33] = "", wfPass[65] = "", wfHost[32] = WIFI_DEFAULT_HOST, wfToken[33] = "";
 static uint32_t wfSince = 0, wfAnnounceAt = 0;
 static volatile uint8_t wfReason = 0;           // last disconnect reason from the Wi-Fi driver
-static bool wfAnnounce = false, webStarted = false, wfEventsHooked = false;
+static bool wfAnnounce = false, webStarted = false, wfEventsHooked = false, mdnsUp = false;
+static void mdnsStop() { if (mdnsUp) { MDNS.end(); mdnsUp = false; } }
 
 static const char *wifiReasonName(uint8_t r) {
   switch (r) {
@@ -478,7 +479,7 @@ static void wifiStart(bool show) {
 }
 
 static void wifiStop() {
-  MDNS.end();
+  mdnsStop();
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
   wfPhase = WF_OFF; wfReason = 0; wfAnnounce = false;
@@ -497,8 +498,8 @@ static void wifiLoop(uint32_t now) {
   bool up = WiFi.status() == WL_CONNECTED;
   if (up && wfPhase != WF_UP) {
     wfPhase = WF_UP; wfSince = now; wfReason = 0;
-    MDNS.end();
-    if (MDNS.begin(wfHost)) {
+    mdnsStop();
+    if ((mdnsUp = MDNS.begin(wfHost))) {
       MDNS.addService("http", "tcp", HTTP_PORT);
       MDNS.addServiceTxt("http", "tcp", "board", "grokface");
       MDNS.addServiceTxt("http", "tcp", "v", FW_VERSION);
@@ -566,6 +567,9 @@ static bool wifiCommand(const char *cmd, JsonDocument &doc) {
   if (!strcmp(cmd, "wifi_scan")) {
     if (WiFi.getMode() == WIFI_OFF) WiFi.mode(WIFI_STA);
     int n = WiFi.scanNetworks();                         // blocks for about 2 to 4 seconds
+    for (int tries = 0; n < 0 && tries < 3; tries++) {  // the radio may be busy joining, try again shortly
+      delay(800); n = WiFi.scanNetworks();
+    }
     JsonDocument d; d["ok"] = true; d["ack"] = "wifi_scan";
     JsonArray a = d["networks"].to<JsonArray>();
     for (int i = 0; i < n && a.size() < 20; i++) {
