@@ -21,9 +21,10 @@
 #include "config.h"
 #include "face_style.h"
 #include "face_render.h"
+#include "timing.h"
 #include "web_page.h"
 
-#define FW_VERSION "0.3.0"
+#define FW_VERSION "0.3.1"
 
 GFXcanvas16 *cv = nullptr;
 
@@ -286,10 +287,10 @@ static void setState(FaceState s, const char *text, int prog, uint32_t ttlMs, Mo
 }
 
 static void checkTimeouts(uint32_t now) {
-  if (exiting && now - exitStart > (uint32_t)(SLIDEOUT_S * 1000)) exiting = false;
-  if (holdMs && state != ST_IDLE && state != ST_SLEEPING && now - stateSince > holdMs) {
+  if (exiting && elapsedOver(now, exitStart, (uint32_t)(SLIDEOUT_S * 1000))) exiting = false;
+  if (holdMs && state != ST_IDLE && state != ST_SLEEPING && elapsedOver(now, stateSince, holdMs)) {
     setState(ST_IDLE, nullptr, -1, 0);
-  } else if (state == ST_IDLE && now - stateSince > SLEEP_AFTER_MS) {
+  } else if (state == ST_IDLE && elapsedOver(now, stateSince, SLEEP_AFTER_MS)) {
     setState(ST_SLEEPING, nullptr, -1, 0);
   }
 }
@@ -303,6 +304,12 @@ static void reply(JsonDocument &d) {
   serializeJson(d, Serial); Serial.print('\n');
 }
 static void wifiFill(JsonObject w);
+// The text on screen right now, as wrapped (two lines joined with a space), or nothing.
+static void addText(JsonDocument &d) {
+  if (!nLines) return;
+  char t[150]; snprintf(t, sizeof(t), "%s%s%s", lines[0], nLines > 1 ? " " : "", nLines > 1 ? lines[1] : "");
+  d["text"] = t;
+}
 static bool wifiCommand(const char *cmd, JsonDocument &doc);
 static void replyErr(const char *err) {
   JsonDocument d; d["ok"] = false; d["err"] = err; reply(d);
@@ -312,6 +319,7 @@ static void replyStatus(const char *ackName) {
   d["ok"] = true;
   d["ack"] = ackName;
   d["state"] = STATE_NAMES[state];
+  addText(d);
   if (progress >= 0) d["progress"] = progress;
   d["uptime_s"] = millis() / 1000;
   d["imu"] = imuOk;
@@ -511,14 +519,14 @@ static void wifiLoop(uint32_t now) {
   } else if (!up && wfPhase == WF_UP) {
     wfPhase = WF_CONNECTING; wfSince = now;    // dropped: the driver reconnects on its own
     wifiEmit("connecting");
-  } else if (!up && wfPhase == WF_CONNECTING && now - wfSince > WIFI_CONNECT_TIMEOUT_MS) {
+  } else if (!up && wfPhase == WF_CONNECTING && elapsedOver(now, wfSince, WIFI_CONNECT_TIMEOUT_MS)) {
     wfPhase = WF_FAILED; wfSince = now;
     const char *rn = wifiReasonName(wfReason);
     announce(ST_CONFUSED, !strcmp(rn, "wrong_password") ? "Wi-Fi password?" :
                           !strcmp(rn, "network_not_found") ? "Can't find Wi-Fi" : "No Wi-Fi yet", 20000);
     wfAnnounce = false;
     wifiEmit("failed");
-  } else if (!up && wfPhase == WF_FAILED && now - wfSince > WIFI_RETRY_MS) {
+  } else if (!up && wfPhase == WF_FAILED && elapsedOver(now, wfSince, WIFI_RETRY_MS)) {
     wfSince = now;
     wifiBegin();                               // keep trying in the background, stays "failed" until it joins
   }
@@ -638,6 +646,7 @@ static void webStatus() {
   replyCapture = &out; fromNet = true;
   JsonDocument d;
   d["ok"] = true; d["ack"] = "status"; d["state"] = STATE_NAMES[state];
+  addText(d);
   if (progress >= 0) d["progress"] = progress;
   d["uptime_s"] = millis() / 1000; d["imu"] = imuOk; d["v"] = FW_VERSION;
   if (lastEvent) { d["last_event"] = lastEvent; d["last_event_age_s"] = (millis() - lastEventAt) / 1000; }
@@ -751,9 +760,11 @@ static void pollInputs(uint32_t now) {
 
 void loop() {
   static uint32_t lastFrame = 0;
-  uint32_t now = millis();
+  // Commands can arrive inside pollSerial and wifiLoop, so read the clock again after each.
+  // A stale `now` here sent every face that came in over Wi-Fi straight back to idle.
   pollSerial();
-  wifiLoop(now);
+  wifiLoop(millis());
+  uint32_t now = millis();
   pollInputs(now);
   checkTimeouts(now);
 
@@ -763,7 +774,7 @@ void loop() {
     blCur = lerpf(blCur, blTarget, 0.08f);
     if (fabsf(blCur - blTarget) < 1) blCur = blTarget;
     analogWrite(PIN_LCD_BL, (int)blCur);
-    render(now);
+    render(millis());                          // fresh clock, so nothing set this loop looks like it started in the future
     lcd_push_frame();
   } else {
     delay(1);
