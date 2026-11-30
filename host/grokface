@@ -5,10 +5,17 @@
 //   grokface motion <name>   (play a motion on the current face)
 //   grokface ping | brightness <0-255> | demo [--delay S] | tour [--delay S] | raw '<json>'
 //   grokface serve [--http-port 8787]        (POST /status on 127.0.0.1)
+//   grokface flash [--dry-run] [--force]     (build + upload the firmware, then ping)
+//   grokface monitor                         (watch what the board prints)
 //
 // When `serve` is running, CLI calls go through it. Otherwise the CLI opens the port directly.
 'use strict';
 const http = require('http');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const readline = require('readline');
+const { spawn, spawnSync } = require('child_process');
 
 const VID = '303a';
 const PID = '1001';
@@ -40,15 +47,19 @@ function usage(code = 0) {
   grokface demo [--delay SECONDS]
   grokface tour [--delay SECONDS]     (the Bateman set)
   grokface serve [--http-port ${DEFAULT_HTTP_PORT}] [--port PATH]
-  grokface list`);
+  grokface flash [--dry-run] [--force] [--port PATH]   build and upload the firmware
+  grokface monitor [--port PATH]                       watch what the board prints
+  grokface list
+  --force closes a PlatformIO monitor that is holding the port without asking`);
   process.exit(code);
 }
 
+const BOOL_FLAGS = new Set(['--direct', '--force', '--dry-run', '--yes']);
 function parseArgs(argv) {
   const opts = { _: [] };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--direct') opts.direct = true;
+    if (BOOL_FLAGS.has(a)) opts[a.slice(2)] = true;
     else if (a === '-h' || a === '--help') opts.help = true;
     else if (a.startsWith('--')) {
       const eq = a.indexOf('=');
@@ -179,13 +190,225 @@ function postToServer(msg, port, timeoutMs = 6000) {
   });
 }
 
+
+// ------------------------------------------------------------------ who holds the port
+// Lists the processes that have this serial port open (macOS and Linux, via lsof).
+function portHolders(portPath) {
+  const paths = [portPath];
+  if (portPath.includes('/dev/cu.')) paths.push(portPath.replace('/dev/cu.', '/dev/tty.'));
+  const r = spawnSync('lsof', ['-t', '-n', ...paths], { encoding: 'utf8' });
+  const pids = [...new Set((r.stdout || '').split(/\s+/).filter(Boolean).map(Number))].filter(p => p !== process.pid);
+  return pids.map(pid => {
+    const ps = spawnSync('ps', ['-o', 'args=', '-p', String(pid)], { encoding: 'utf8' });
+    const args = (ps.stdout || '').trim();
+    return { pid, args, ...describe(args) };
+  });
+}
+
+// Plain-English name for a process, and whether we may close it (PlatformIO / miniterm style monitors only).
+function describe(args) {
+  const a = args.toLowerCase();
+  if (/(^|[\/\s])(pio|platformio)(\s|$)/.test(a) && /device\s+monitor/.test(a)) return { name: 'the PlatformIO serial monitor (pio device monitor)', closable: true };
+  if (/miniterm/.test(a)) return { name: 'a miniterm serial monitor', closable: true };
+  if (/(^|[\/\s])(pio|platformio)(\s|$)/.test(a)) return { name: 'a PlatformIO task (pio)', closable: true };
+  if (/grokface/.test(a) && /\bserve\b/.test(a)) return { name: 'grokface serve (the HTTP bridge)', closable: false };
+  if (/grokface/.test(a)) return { name: 'another grokface command', closable: false };
+  if (/(^|\/)screen(\s|$)/.test(a)) return { name: 'the screen terminal program', closable: false };
+  if (/arduino/.test(a)) return { name: 'the Arduino IDE', closable: false };
+  if (/code helper|visual studio code|cursor/.test(a)) return { name: 'your code editor (VS Code or Cursor)', closable: false };
+  if (/chrome|safari|firefox/.test(a)) return { name: 'a web browser (Web Serial)', closable: false };
+  const exe = args.split(/\s+/)[0];
+  return { name: exe ? `a program called "${path.basename(exe)}"` : 'a program that has already quit', closable: false };
+}
+
+function ask(question) {
+  if (!process.stdin.isTTY) return Promise.resolve(false);
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  return new Promise(r => rl.question(question, a => { rl.close(); r(/^y(es)?$/i.test(a.trim())); }));
+}
+
+const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function stopProcess(pid) {
+  try { process.kill(pid, 'SIGTERM'); } catch { return !alive(pid); }
+  for (let i = 0; i < 20 && alive(pid); i++) await sleep(100);
+  if (alive(pid)) { try { process.kill(pid, 'SIGKILL'); } catch {} await sleep(200); }
+  return !alive(pid);
+}
+
+// Make sure nothing holds the port. Closes PlatformIO-style monitors only, after asking (or with --force / auto).
+// Returns true when the port is free.
+async function freePort(portPath, opts, { auto = false } = {}) {
+  const holders = portHolders(portPath);
+  if (!holders.length) return true;
+  for (const h of holders) console.error(`The board's port ${portPath} is being used by ${h.name} (process ${h.pid}).`);
+  const blockers = holders.filter(h => !h.closable);
+  if (blockers.length) {
+    for (const h of blockers) console.error(`grokface only closes PlatformIO monitors. Quit ${h.name} yourself, then try again. If it runs in a Terminal window, press Control+C there.`);
+    return false;
+  }
+  let ok = auto || opts.force || opts.yes;
+  if (!ok) {
+    if (!process.stdin.isTTY) { console.error('Run the same command again with --force to close it, or press Control+C in the window where it runs.'); return false; }
+    ok = await ask(`Close it now? [y/N] `);
+  }
+  if (!ok) { console.error('Left it running. Press Control+C in its window to stop it, then try again.'); return false; }
+  for (const h of holders) {
+    const done = await stopProcess(h.pid);
+    console.error(done ? `Closed ${h.name}.` : `Could not close process ${h.pid}. Stop it yourself with Control+C.`);
+    if (!done) return false;
+  }
+  await sleep(300);
+  return portHolders(portPath).length === 0;
+}
+
+const isBusy = e => /lock port|Resource busy|Resource temporarily unavailable|EBUSY/i.test(e && e.message || '');
+
+async function openDevice(opts) {
+  const p = await findPort(opts.port);
+  let dev = new Device(p);
+  try { await dev.open(); return dev; }
+  catch (e) {
+    if (!isBusy(e)) throw e;
+    if (!(await freePort(p, opts))) { const err = new Error('port busy'); err.handled = true; throw err; }
+    dev = new Device(p); await dev.open(); return dev;
+  }
+}
+
+// ------------------------------------------------------------------ PlatformIO
+function findPio() {
+  const cands = [process.env.PIO_BIN, 'pio', 'platformio', path.join(os.homedir(), '.platformio/penv/bin/pio'),
+    '/opt/homebrew/bin/pio', '/usr/local/bin/pio', path.join(os.homedir(), '.local/bin/pio')].filter(Boolean);
+  for (const c of cands) {
+    const r = spawnSync(c, ['--version'], { encoding: 'utf8' });
+    if (r.status === 0) return c;
+  }
+  return null;
+}
+
+function pioMissing() {
+  console.error(`PlatformIO is not installed. It is the free tool that builds the firmware and copies it to the board.
+
+Install it one of these ways, then run ./grokface flash again.
+  Mac with Homebrew:   brew install platformio
+  Any Mac or Linux:    curl -fsSL -o get-platformio.py https://raw.githubusercontent.com/platformio/platformio-core-installer/master/get-platformio.py && python3 get-platformio.py
+More help: https://docs.platformio.org/en/latest/core/installation/index.html`);
+}
+
+const BOOT_STEPS = `The computer could not talk to the board to copy the firmware. Put the board in download mode and try again.
+  1. Press and hold the BOOT button. In the case it is the middle plunger, push it with a finger.
+  2. While holding BOOT, press and release RST. RST is sealed inside the case on the left, so open the case,
+     or unplug the USB-C cable and plug it back in while you keep holding BOOT.
+  3. Let go of BOOT.
+  4. Run ./grokface flash again.
+Also check that the cable carries data. Some USB-C cables only charge.`;
+
+function firmwareDir() { return path.resolve(__dirname, '..', 'firmware'); }
+
+function runPio(pio, args, cwd) {
+  return new Promise(resolve => {
+    let out = '';
+    const ch = spawn(pio, args, { cwd, env: process.env });
+    const tee = (stream, dst) => stream.on('data', d => { out += d; dst.write(d); });
+    tee(ch.stdout, process.stdout); tee(ch.stderr, process.stderr);
+    ch.on('close', code => resolve({ code, out }));
+    ch.on('error', e => resolve({ code: -1, out: String(e) }));
+  });
+}
+
+async function waitForBoard(timeoutMs = 20000) {
+  const { SerialPort } = serialLib();
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeoutMs) {
+    const ports = await SerialPort.list();
+    const p = ports.find(x => (x.vendorId || '').toLowerCase() === VID && (x.productId || '').toLowerCase() === PID);
+    if (p) return p.path.replace('/dev/tty.', '/dev/cu.');
+    await sleep(500);
+  }
+  return null;
+}
+
+async function pingWithRetry(portPath, tries = 6) {
+  for (let i = 0; i < tries; i++) {
+    try {
+      const dev = new Device(portPath); await dev.open();
+      try { return await dev.send({ cmd: 'ping' }, 2500); } finally { await dev.close(); }
+    } catch (e) { await sleep(800); }
+  }
+  return null;
+}
+
+async function flash(opts) {
+  const dry = !!opts['dry-run'];
+  console.log(dry ? 'Dry run. Nothing will be copied to the board.' : 'Flashing GrokkyMcGrokFace.');
+  const pio = findPio();
+  if (!pio) { pioMissing(); process.exit(2); }
+  console.log(`Step 1 of 4. Found PlatformIO (${pio}).`);
+
+  let portPath = null;
+  try { portPath = await findPort(opts.port); } catch {}
+  if (!portPath) {
+    console.error('Step 2 of 4. No board found. Plug the face in with a USB-C data cable and try again.\nIf it is plugged in and still not found, it may need download mode.\n\n' + BOOT_STEPS);
+    process.exit(1);
+  }
+  console.log(`Step 2 of 4. Found the board on ${portPath}.`);
+  const holders = portHolders(portPath);
+  if (holders.length) {
+    if (dry) {
+      for (const h of holders) console.log(`  ${portPath} is in use by ${h.name} (process ${h.pid}). A real flash would ${h.closable ? 'close it first' : 'stop here and ask you to close it'}.`);
+    } else if (!(await freePort(portPath, opts, { auto: true }))) process.exit(1);
+  } else console.log('  Nothing else is using the port.');
+
+  const fw = firmwareDir();
+  console.log(`Step 3 of 4. ${dry ? 'Building' : 'Building and uploading'} the firmware in ${fw}. The first run downloads tools and can take a few minutes.`);
+  const args = dry ? ['run'] : ['run', '-t', 'upload', '--upload-port', portPath];
+  const r = await runPio(pio, args, fw);
+  if (r.code !== 0) {
+    if (/Errno 16|Resource busy|Cannot lock port/i.test(r.out)) console.error('\nAnother program grabbed the port during the upload. Close any serial monitor, then run ./grokface flash again.');
+    else if (/Failed to connect|No serial data received|could not open port|Timed out waiting|Wrong boot mode/i.test(r.out)) console.error('\n' + BOOT_STEPS);
+    else console.error('\nThe build or upload failed. The lines above say why. Send them to whoever helps you with the face.');
+    process.exit(1);
+  }
+  if (dry) { console.log('Step 4 of 4. Skipped in a dry run. The firmware builds. Run ./grokface flash to copy it to the board.'); return; }
+
+  console.log('Step 4 of 4. Waiting for the board to restart.');
+  await sleep(1500);
+  const back = await waitForBoard();
+  const ack = back && await pingWithRetry(back);
+  if (ack && ack.ok) {
+    console.log(`\nAll set. GrokkyMcGrokFace is running firmware ${ack.v || '?'} on ${back}. Try ./grokface excited`);
+  } else {
+    console.error('\nThe upload finished but the board did not answer yet. Unplug the USB-C cable, plug it back in, then run ./grokface ping');
+    process.exit(1);
+  }
+}
+
+// ------------------------------------------------------------------ monitor
+async function monitor(opts) {
+  const portPath = await findPort(opts.port);
+  if (!(await freePort(portPath, opts))) process.exit(1);
+  console.log(`Watching ${portPath}. Press Control+C to stop (the Control key, not Command).`);
+  const pio = findPio();
+  if (pio && !opts.direct) {
+    const ch = spawn(pio, ['device', 'monitor', '-p', portPath, '-b', '115200', '--quiet'], { stdio: 'inherit', cwd: firmwareDir() });
+    process.on('SIGINT', () => {});            // let pio handle Control+C and exit on its own
+    ch.on('close', code => { console.log('\nStopped watching.'); process.exit(code || 0); });
+    return;
+  }
+  const { SerialPort, ReadlineParser } = serialLib();
+  const port = new SerialPort({ path: portPath, baudRate: 115200, hupcl: false });
+  port.pipe(new ReadlineParser({ delimiter: '\n' })).on('data', l => console.log(String(l).trim()));
+  port.on('error', e => { console.error(`grokface: ${e.message}`); process.exit(1); });
+  process.on('SIGINT', () => { console.log('\nStopped watching.'); port.close(() => process.exit(0)); });
+}
+
 async function sendOnce(msg, opts) {
   if (!opts.direct) {
     try { return await postToServer(msg, Number(opts['http-port']) || DEFAULT_HTTP_PORT); }
     catch (e) { if (e.code !== 'ECONNREFUSED') throw e; }
   }
-  const dev = new Device(await findPort(opts.port));
-  await dev.open();
+  const dev = await openDevice(opts);
   try { return await dev.send(msg); }
   finally { await dev.close(); }
 }
@@ -255,6 +478,8 @@ async function demo(opts, steps) {
   if (!cmd || opts.help) usage(cmd ? 0 : 1);
   try {
     if (cmd === 'serve') return await serve(opts);
+    if (cmd === 'flash') return await flash(opts);
+    if (cmd === 'monitor') return await monitor(opts);
     if (cmd === 'demo') return await demo(opts);
     if (cmd === 'tour') return await demo({ delay: 4, ...opts }, TOUR);
     if (cmd === 'list') {
@@ -266,8 +491,9 @@ async function demo(opts, steps) {
     console.log(JSON.stringify(ack));
     process.exit(ack && ack.ok ? 0 : 1);
   } catch (e) {
+    if (e.handled) process.exit(1);
     let hint = '';
-    if (/lock port|Resource busy|Resource temporarily unavailable/i.test(e.message)) hint = '\nThe serial port is in use. Quit pio device monitor, screen, another grokface serve or any serial app, then try again.';
+    if (isBusy(e)) hint = '\nAnother program is using the board. Run ./grokface ping to see which one.';
     else if (/timeout waiting for ack/i.test(e.message)) hint = '\nThe board did not answer. Replug it, or reflash it from firmware/ with: pio run -t upload';
     console.error(`grokface: ${e.message}${hint}`);
     process.exit(1);

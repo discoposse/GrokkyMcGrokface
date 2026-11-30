@@ -21,6 +21,89 @@ The board is a Waveshare ESP32-S3-LCD-1.69 (V2, no touch) with a 240x280 screen,
 
 The Amazon listing does not say V2 anywhere. The board in this build is a V2 unit (QFN56, rev 0.2). Check the revision on yours, because pins can differ between board versions. The firmware pin map is in `firmware/include/board_pins.h`.
 
+## Getting started
+
+These steps get the face running from a Mac. You type the commands in the Terminal app, which is in Applications, then Utilities. Copy one line at a time, paste it into Terminal and press Return.
+
+### 1. Get the code
+
+This puts the firmware for the board and the program that controls it on your Mac.
+
+```bash
+cd ~/Documents
+git clone https://github.com/discoposse/GrokkyMcGrokface.git GrokkyMcGrokFace
+cd GrokkyMcGrokFace/host
+```
+
+If the Mac offers to install developer tools when you run `git`, click Install and run the line again.
+
+### 2. Install the tools
+
+Node.js runs the control program. PlatformIO turns the firmware into a file the board understands and copies it onto the board. With Homebrew, one line installs both.
+
+```bash
+brew install node platformio
+```
+
+No Homebrew? Get Node.js from https://nodejs.org and run `./grokface flash` once, which prints the PlatformIO install line for you.
+
+Then download the small library the control program uses to talk over USB. You only do this once.
+
+```bash
+npm install
+```
+
+### 3. Plug in the board
+
+Use a USB-C cable that carries data. Some cables only charge. Check that the Mac sees the board.
+
+```bash
+./grokface list
+```
+
+One line should end in `303a 1001 Espressif`. That is the board.
+
+### 4. Put the firmware on the board
+
+```bash
+./grokface flash
+```
+
+This builds the firmware, closes a serial monitor if one is holding the board, copies the firmware over, waits for the board to restart and checks that it answers. The first run downloads build tools and takes a few minutes. When it works you see a line like `All set. GrokkyMcGrokFace is running firmware 0.2.0`. Run it again after you update the code with `git pull`.
+
+To check that everything builds without touching the board, run `./grokface flash --dry-run`.
+
+### 5. Change the face
+
+```bash
+./grokface excited
+./grokface oooh
+./grokface tour
+```
+
+The full list of faces and motions is under Host CLI below.
+
+### Watching what the board says
+
+```bash
+./grokface monitor
+```
+
+This shows every line the board sends, such as replies and button presses. Press Control+C to stop it. That is the Control key at the bottom left of the keyboard, not Command. Command+C only copies text and leaves the monitor running. While a monitor runs, other commands cannot reach the board. grokface tells you when that happens and offers to close a PlatformIO monitor for you.
+
+## If something goes wrong
+
+- `No board found` means the Mac does not see the board. Try another USB-C cable, plug it straight into the Mac and run `./grokface list` again.
+- `is being used by ...` names the program that has the board open. For a PlatformIO monitor, answer `y` to close it, or add `--force` to the command. For anything else, quit that program and try again.
+- `PlatformIO is not installed` means step 2 is not done. The message shows the install line.
+- `could not talk to the board to copy the firmware` means the board needs download mode. Hold BOOT, press and release RST, let go of BOOT and run `./grokface flash` again. In the case, BOOT is the middle plunger. RST is sealed inside on the left, so either open the case or unplug and replug the cable while holding BOOT.
+- `did not answer yet` after a flash usually clears if you unplug the cable, plug it back in and run `./grokface ping`.
+- `command not found` or `No such file` means Terminal is in the wrong folder. Run `cd ~/Documents/GrokkyMcGrokFace/host` first.
+- `serialport module missing` means `npm install` has not run in the `host` folder.
+- `timeout waiting for ack from device` means the board is not running the face firmware. Run `./grokface flash`.
+- If `./grokface ping` shows the new state but the screen looks the same, run `./grokface brightness 255`, then unplug and replug the board.
+- Still stuck? Run `GROKFACE_DEBUG=1 ./grokface ping` and send the output to whoever helps you.
+
 ## Gallery
 
 These GIFs come from the same drawing code as the firmware (`firmware/include/face_render.h`), rendered on a desktop with `tools/sim`. They match what the board shows at 280x240.
@@ -86,33 +169,22 @@ Verified on a real board, facing the Mac from the front.
 - BOOT is in the middle. Its plunger stands 1 mm proud, so use a finger.
 - RST is on the left. It is sealed inside with no plunger.
 
-## Flashing
+## Flashing by hand
 
-Install PlatformIO, plug the board in over USB-C, then run the following in `firmware/`.
+`./grokface flash` is the easy way. If you already use PlatformIO, the same thing by hand is the following, run in `firmware/`.
 
 ```bash
 pio run -t upload
 pio device monitor
 ```
 
-If the upload cannot connect, hold BOOT, tap RST, release BOOT and upload again.
-
-`pio device monitor` keeps the serial port open. Quit it with Ctrl+C before you use the host CLI, or the CLI fails with `Cannot lock port`.
+Quit the monitor with Control+C before you use the host CLI, or the CLI reports that the port is busy.
 
 Orientation is set by `LCD_ORIENTATION` in `firmware/include/board_pins.h`. The default is 0x68, which puts the USB port at the bottom of the picture. This is how the board sits in the case. Use 0xA8 if you want the USB port on top, for example on a bench with no case.
 
 ## Host CLI
 
-Run these from the repo root. Node 16 or newer is needed.
-
-```bash
-cd host
-npm install
-./grokface list
-./grokface ping
-```
-
-`list` should show a port with `303a 1001 Espressif`. `ping` should print a reply like `{"ok":true,"ack":"pong","state":"idle",...}`. Once both work, change the face.
+Run these from the `host` folder after the getting started steps.
 
 ```bash
 ./grokface idle
@@ -130,10 +202,12 @@ npm install
 ./grokface brightness 120
 ./grokface demo
 ./grokface tour
+./grokface flash
+./grokface monitor
 ./grokface serve
 ```
 
-Options are `--progress 0..100`, `--ttl SECONDS`, `--motion NAME`, `--exit slideout`, `--port PATH` and `--direct`. `tour` plays the Bateman set one face at a time. `serve` opens an HTTP bridge on 127.0.0.1 port 8787 and owns the serial port while it runs. When `serve` is running, the other commands go through it.
+Options are `--progress 0..100`, `--ttl SECONDS`, `--motion NAME`, `--exit slideout`, `--port PATH`, `--direct` and `--force`. `--force` closes a PlatformIO monitor that holds the port without asking. `flash --dry-run` builds without uploading. `tour` plays the Bateman set one face at a time. `serve` opens an HTTP bridge on 127.0.0.1 port 8787 and owns the serial port while it runs. When `serve` is running, the other commands go through it.
 
 ### Faces
 
@@ -182,15 +256,6 @@ Preview GIFs and a contact sheet can be built on any Linux or Mac with g++ and P
 ```bash
 python3 tools/sim/render_previews.py /tmp/grokface-previews
 ```
-
-### If the face does not change
-
-- `grokface: ... Cannot lock port` means another program has the port open. Quit `pio device monitor`, `screen`, a second `grokface serve` or any serial app, then try again.
-- `No ESP32-S3 (USB 303A:1001) found` means the board is not seen. Use a data USB-C cable, replug it and run `./grokface list` again.
-- `serialport module missing` means `npm install` has not run in `host/`.
-- `timeout waiting for ack from device` means the board is not running the face firmware. Flash it again from `firmware/` with `pio run -t upload`.
-- If `ping` works and the reply shows the new state but the screen looks the same, check the backlight with `./grokface brightness 255`, then tap RST to restart the board.
-- Run any command with `GROKFACE_DEBUG=1` in front to print every line the board sends.
 
 ## Serial protocol
 
