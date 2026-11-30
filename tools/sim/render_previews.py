@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Build the desktop preview tool, run it, and write GIFs plus a contact sheet.
 
-usage: python3 tools/sim/render_previews.py [out_dir]
+usage: python3 tools/sim/render_previews.py [out_dir] [--docs]
+  --docs also copies the per-state and per-motion GIFs into docs/faces/ for the README gallery.
 Needs g++, git and Pillow (pip install pillow).
 """
-import os, struct, subprocess, sys, tempfile
+import os, shutil, struct, subprocess, sys, tempfile
 from PIL import Image, ImageDraw, ImageFont
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OUT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "out"))
+ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
+DOCS = "--docs" in sys.argv
+OUT = os.path.abspath(ARGS[0] if ARGS else os.path.join(HERE, "out"))
+DOCS_DIR = os.path.join(HERE, "..", "..", "docs", "faces")
 os.makedirs(OUT, exist_ok=True)
 
 # frame (seconds) used for each face on the contact sheet
@@ -56,6 +60,9 @@ def main():
                 t = SHEET_T.get(name, 2.0)
                 stills[name] = frames[min(len(frames) - 1, int(t * 1000 / ms))]
                 stills[name].save(os.path.join(OUT, name + ".png"))
+            if DOCS and (name in ORDER or name.startswith("motion_")):
+                os.makedirs(DOCS_DIR, exist_ok=True)
+                shutil.copy(os.path.join(OUT, name + ".gif"), os.path.join(DOCS_DIR, name + ".gif"))
             print("wrote", name)
     # contact sheet
     cols, w, h, pad, lab = 4, 280, 240, 12, 26

@@ -73,7 +73,22 @@ int main(int argc, char **argv) {
     float len = 3.2f;
     if (s == ST_OOOH) len = 4.2f;
     if (s == ST_NERVOUS || s == ST_CONFUSED) len = 4.0f;
+    if (s == ST_BLANK) len = 9.2f;                 // long enough to catch its rare blink
+    if (s == ST_OOOH) len = 6.0f;                  // one full oooh loop
     run(dir, STATE_NAMES[s], len, st, 1);
+  }
+  // each motion on a fitting face, played twice so the GIF loops
+  {
+    struct M { const char *name; FaceState s; Motion m; };
+    static const M ms[] = {{"motion_whoosh", ST_EXCITED, MO_WHOOSH}, {"motion_slide", ST_IDLE, MO_SLIDE},
+                           {"motion_shake", ST_ERROR, MO_SHAKE}, {"motion_bounce", ST_GRIN, MO_BOUNCE},
+                           {"motion_lean", ST_SMUG, MO_LEAN}, {"motion_nod", ST_IDLE, MO_NOD}};
+    for (const M &m : ms) {
+      Step st[2] = {{0.0f, m.s, nullptr, -1, m.m}, {1.7f, m.s, nullptr, -1, m.m}};
+      run(dir, m.name, 3.4f, st, 2);
+    }
+    Step so[2] = {{0.0f, ST_EXCITED, nullptr, -1, MO_AUTO}, {1.6f, ST_IDLE, nullptr, -1, MO_AUTO}};
+    run(dir, "motion_slideout", 2.8f, so, 2);
   }
   // excited whoosh in, hold, then slide out back to idle
   { Step st[2] = {{0.2f, ST_EXCITED, nullptr, -1, MO_AUTO}, {2.2f, ST_IDLE, nullptr, -1, MO_AUTO}}; run(dir, "seq_excited_whoosh_slideout", 3.4f, st, 2); }
