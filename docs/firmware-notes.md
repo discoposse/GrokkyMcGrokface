@@ -80,19 +80,25 @@ Newline-delimited JSON at 115200 over USB CDC.
 | Message | Meaning |
 |---|---|
 | `{"state":"working","text":"...","progress":40,"ttl":120}` | set state. `text`, `progress`, `ttl` optional |
+| `{"state":"excited","motion":"whoosh","exit":"slideout"}` | set state with an entry motion and an exit motion |
+| `{"motion":"shake"}` | play a motion on the face that is showing |
 | `{"cmd":"ping"}` | reply with state, uptime, version |
 | `{"cmd":"brightness","value":180}` | backlight 0..255 |
 
-States: `idle`, `thinking`, `working`, `waiting_on_you`, `done`, `error`, `sleeping`
-(aliases `waiting`, `sleep`, `happy`). Leaving out `text` shows a default label.
+States: `idle`, `thinking`, `working`, `waiting_on_you`, `done`, `error`, `sleeping`, `celebrate`,
+`confused`, `oooh`, `smug`, `stare`, `grin`, `nervous`, `blank`, `excited`, `smirk`. The README has the full
+table with aliases and hold times. Motions: `whoosh`, `slide`, `shake`, `bounce`, `lean`, `nod`, `none`.
+Exit: `slideout` or `none`. Unknown names reply `unknown_state`, `unknown_motion` or `unknown_exit`. Leaving out `text` shows a default label.
 Use `\n` in text to force a line break. Text is limited to 2 lines and cut with "..." past that.
 Non-ASCII characters are mapped to ASCII where possible.
 
 Replies: `{"ok":true,"ack":"working","progress":40}` or `{"ok":false,"err":"unknown_state"}`.
-On boot the device prints `{"hello":"grokface","v":"0.1.0","w":240,"h":280}`.
+On boot the device prints `{"hello":"grokface","v":"0.2.0","w":280,"h":240,...}`.
 
-Timeouts (in `config.h`): thinking, working and error drop to idle after 5 min with no new
-message. waiting_on_you holds 30 min. done shows 20 s. Idle turns into sleeping after 20 min,
+Timeouts are in `config.h`. thinking, working and error drop to idle after 5 min with no new
+message. waiting_on_you holds 30 min. done, celebrate, oooh, excited and grin show for 20 s
+(`DONE_HOLD_MS`, `REACT_HOLD_MS`). confused, smug, stare, nervous, blank and smirk hold 60 s
+(`EXPR_HOLD_MS`). Any new message restarts the timer. Idle turns into sleeping after 20 min,
 and the backlight dims.
 
 ## Changing the style
@@ -106,7 +112,7 @@ Everything visual is in `firmware/include/face_style.h`.
 
 The current shapes are a placeholder set (rounded plate, pill eyes, thin arc mouth). They are not
 yet matched to the Grok Bot shapes from the app. Once there is a reference, update the values
-above, or replace the drawing in `render()` in `src/main.cpp` if the shapes need new primitives.
+above, or replace the drawing in `renderFace()` in `include/face_render.h` if the shapes need new primitives.
 Rebuild with `pio run -t upload`.
 
 
@@ -157,3 +163,64 @@ Thresholds are in `firmware/include/config.h`. A "hit" is a change in accelerati
 - `IMU_BOOT_IGNORE_MS` and `IMU_COOLDOWN_MS` suppress the first 1.5 s after boot and 1.5 s after a shake.
 
 To tune inside the case, print and mount it first, since the case changes how taps feel. To watch events live: `cat /dev/cu.usbmodem2101`.
+
+
+## Expressions and the motion layer
+
+Drawing lives in `firmware/include/face_render.h`. It only touches the GFX canvas, so the same code
+builds for the board and for the desktop preview in `tools/sim/`.
+
+Each frame is built in layers. The motion layer moves the plate and face together. The face is
+described by a `Face` struct with numbers for each eye (size, offset, top lid, lid tilt, cheek
+push-up, brow height and tilt) and for the mouth (width, opening, slant). `buildFace()` fills it
+in per state, and the renderer eases every number toward its target each frame, so one face
+blends into the next. Discrete parts (eye kind, mouth kind, sweat drop, "?" glyph, catchlights)
+switch at once.
+
+How each Bateman face is built
+
+- `oooh` is a keyframed 3.6 s sequence that replays every 6 s. Brows fade in and climb, the eyes
+  grow 22 percent, the mouth goes from a flat line to a tall O, the head leans back and tilts,
+  then a slow nod forward and settle.
+- `smug` uses heavy top lids with a slight upward inner tilt, a cheek push on one eye and a half
+  smile that only lifts on one side.
+- `stare` tilts both lids down toward the nose, adds low frowning brows, turns blinking and
+  breathing off and pushes the eyes in over 3 s.
+- `grin` pushes both cheeks up into the eyes, raises the brows a little too far and shows a
+  rounded row of teeth with a small tremble.
+- `nervous` shrinks the eyes and darts them side to side, tilts the brows up in the middle and
+  drips a sweat drop down the right temple.
+- `blank` flattens the lids, dims the eyes toward the plate colour, stops breathing and blinks
+  about once every 9 s.
+- `excited` grows the eyes with two catchlights each, raises the brows and opens the smile.
+- `smirk` raises one brow high with a periodic twitch, narrows the other eye and uses the
+  lopsided smile.
+- `confused` raises one brow, shrinks and lids the other eye, slants the mouth and floats a
+  small "?" built from an arc, a stem and a dot.
+
+Motion timings are in `config.h` (`WHOOSH_S`, `WHOOSH_OVERSHOOT`, `SLIDE_S`, `SLIDEOUT_S`,
+`SHAKE_S`, `BOUNCE_S`, `LEAN_S`, `NOD_S`). The whoosh uses an ease-out-back curve, so it passes
+its resting spot and settles back. While it moves fast, two faded ghost plates and five speed
+lines trail behind it. The slide-out winds up slightly to the left, then accelerates off to the
+right, and the next state slides in once it is gone.
+
+Idle has its own small motions. The blink comes every 2.8 to 6.5 s, a sideways glance every
+5 to 11 s (`GLANCE_*`) and a slow breathing bob.
+
+### Redraws
+
+The frame is still drawn into one off-screen 280x240 canvas (131 KB) and pushed to the panel,
+so the screen never shows a half-drawn frame. The push now hashes each 10-row band and only
+sends bands that changed since the last frame, which cuts SPI traffic when text, the progress
+bar or large parts of the plate are still.
+
+### Preview without a board
+
+```bash
+python3 tools/sim/render_previews.py /tmp/grokface-previews
+```
+
+This builds `tools/sim/sim.cpp` against Adafruit GFX with g++, runs the real `face_render.h`,
+and writes a GIF per state, a few sequences (`tour_bateman.gif`,
+`seq_excited_whoosh_slideout.gif`, `seq_compact_text.gif`), filmstrips and `contact_sheet.png`.
+Needs g++, git and Pillow.
