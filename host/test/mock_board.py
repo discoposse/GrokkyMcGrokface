@@ -12,10 +12,11 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--http-port", type=int, default=8999)
 ap.add_argument("--token", default="")
 ap.add_argument("--version", default="0.3.0")
+ap.add_argument("--revert-bug", action="store_true", help="act like firmware 0.3.0 before the fix: faces sent over Wi-Fi drop straight back to idle")
 args = ap.parse_args()
 
 lock = threading.Lock()
-board = {"state": "idle", "wifi": {"status": "off", "host": "grokface.local", "token": bool(args.token)},
+board = {"state": "idle", "text": None, "wifi": {"status": "off", "host": "grokface.local", "token": bool(args.token)},
          "ssid": "", "token": args.token, "joined_at": None, "log": []}
 STATES = {"idle", "thinking", "working", "waiting_on_you", "done", "error", "sleeping", "celebrate", "confused",
           "oooh", "smug", "stare", "grin", "nervous", "blank", "excited", "smirk"}
@@ -28,11 +29,16 @@ def wifi():
     w["token"] = bool(board["token"])
     return w
 
+def status(ack):
+    d = {"ok": True, "ack": ack, "state": board["state"], "v": args.version, "wifi": wifi()}
+    if board["text"]: d["text"] = board["text"]
+    return d
+
 def handle(msg, from_net):
     with lock:
         board["log"].append(("net" if from_net else "usb", msg))
         cmd = msg.get("cmd")
-        if cmd == "ping": return {"ok": True, "ack": "pong", "state": board["state"], "v": args.version, "wifi": wifi()}
+        if cmd == "ping": return status("pong")
         if cmd == "wifi_status": return {"ok": True, "ack": "wifi_status", "wifi": wifi()}
         if cmd == "wifi_scan": return {"ok": True, "ack": "wifi_scan", "networks": [{"ssid": "HomeNet", "rssi": -50, "open": False}, {"ssid": "Cafe", "rssi": -80, "open": True}]}
         if cmd in ("wifi_set", "wifi_forget"):
@@ -50,7 +56,10 @@ def handle(msg, from_net):
         st = msg.get("state")
         if st is None and "motion" in msg: return {"ok": True, "ack": "motion", "motion": msg["motion"]}
         if st not in STATES: return {"ok": False, "err": "unknown_state"}
-        board["state"] = st
+        if args.revert_bug and from_net:
+            board["state"], board["text"] = "idle", None     # accepted, then the stale-clock timeout fires
+        else:
+            board["state"], board["text"] = st, msg.get("text")
         return {"ok": True, "ack": st}
 
 # ---- USB (pty)
@@ -88,8 +97,8 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         p = urlparse(self.path).path
         if p == "/status":
-            with lock: s = board["state"]
-            return self.send(200, {"ok": True, "ack": "status", "state": s, "v": args.version, "wifi": wifi()})
+            with lock: d = status("status")
+            return self.send(200, d)
         self.send(404, {"ok": False, "err": "not_found"})
     def do_POST(self):
         if urlparse(self.path).path != "/cmd": return self.send(404, {"ok": False, "err": "not_found"})

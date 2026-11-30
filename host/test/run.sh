@@ -40,5 +40,13 @@ check "curl example"                0 '"ack": ?"excited"'       -- curl -s -X PO
 check "usb wifi setup with token"   0 "--token s3cret"          -- env GROKFACE_WIFI_PASSWORD=goodpass1 ./grokface wifi setup --ssid HomeNet --token s3cret "${U[@]}"
 check "token missing"               1 "wants a token"           -- ./grokface done --host 127.0.0.1:$PORT
 check "token given"                 0 '"ack":"done"'            -- ./grokface done --host 127.0.0.1:$PORT --token s3cret
+check "check over usb"              0 "All faces stayed"        -- ./grokface check "${U[@]}"
+check "check over wifi"             0 "All faces stayed"        -- ./grokface check --host 127.0.0.1:$PORT --token s3cret
 check "usb wifi forget"             0 "forgot"                  -- ./grokface wifi forget "${U[@]}"
+kill $MOCK 2>/dev/null; wait $MOCK 2>/dev/null
+# The 0.3.0 bug: faces sent over Wi-Fi were accepted, then dropped straight back to idle. check must catch it.
+python3 test/mock_board.py --http-port $PORT --revert-bug > /tmp/grokface-mock.out 2>&1 &
+MOCK=$!
+for i in $(seq 50); do curl -s -m1 http://127.0.0.1:$PORT/status >/dev/null && break; sleep 0.1; done
+check "check catches revert bug"    1 "FAIL  sent excited"      -- ./grokface check --host 127.0.0.1:$PORT
 exit $fail

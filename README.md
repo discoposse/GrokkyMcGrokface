@@ -69,7 +69,7 @@ One line should end in `303a 1001 Espressif`. That is the board.
 ./grokface flash
 ```
 
-This builds the firmware, closes a serial monitor if one is holding the board, copies the firmware over, waits for the board to restart and checks that it answers. The first run downloads build tools and takes a few minutes. When it works you see a line like `All set. GrokkyMcGrokFace is running firmware 0.3.0`. Run it again after you update the code with `git pull`.
+This builds the firmware, closes a serial monitor if one is holding the board, copies the firmware over, waits for the board to restart and checks that it answers. The first run downloads build tools and takes a few minutes. When it works you see a line like `All set. GrokkyMcGrokFace is running firmware 0.3.1`. Run it again after you update the code with `git pull`.
 
 To check that everything builds without touching the board, run `./grokface flash --dry-run`.
 
@@ -115,6 +115,7 @@ Other Wi-Fi commands, run from the `host` folder.
 ./grokface wifi status     # is it on Wi-Fi, and at what address (add --host to ask over Wi-Fi)
 ./grokface wifi scan       # the networks the board can see
 ./grokface wifi forget     # erase the saved network and turn Wi-Fi off (over USB)
+./grokface check           # send three faces and confirm each one stays on screen (add --host for Wi-Fi)
 ```
 
 Running `wifi setup` again replaces the saved network. Flashing new firmware keeps it.
@@ -178,6 +179,7 @@ This shows every line the board sends, such as replies and button presses. Press
 - `Could not find grokface.local` means your computer cannot look up the name. Use the number address from the screen or from `./grokface wifi status`. On a Mac, check that the Mac is on the same Wi-Fi network as the board, not a guest network and not only on a VPN. A VPN can block local names. Turn it off and try again.
 - `did not answer` means the board is on the network but your computer cannot reach it. Many routers keep devices apart on guest networks, and some mesh systems do it on the main network too. Look for a setting called client isolation, AP isolation or device isolation and turn it off, or move the board and the computer to the same non-guest network.
 - `wants a token` means the board was set up with a token. Add `--token` or set `GROKFACE_TOKEN`. To drop the token, run `./grokface wifi setup` again without `--token`.
+- If the face moves but does not change, or the text never shows, the board runs 0.3.0, which had a timer bug that sent new faces straight back to idle. Run `./grokface flash`, then `./grokface check --host grokface.local`.
 - To start over, run `./grokface wifi forget` with the cable plugged in, then `./grokface wifi setup`.
 
 ## Gallery
@@ -286,7 +288,7 @@ Run these from the `host` folder after the getting started steps.
 ./grokface --host grokface.local excited
 ```
 
-Options are `--progress 0..100`, `--ttl SECONDS`, `--motion NAME`, `--exit slideout`, `--port PATH`, `--direct` and `--force`. `--force` closes a PlatformIO monitor that holds the port without asking. `flash --dry-run` builds without uploading. `tour` plays the Bateman set one face at a time. `serve` opens an HTTP bridge on 127.0.0.1 port 8787 and owns the serial port while it runs. When `serve` is running, the other commands go through it. `--host NAME` or `GROKFACE_HOST` sends any face command straight to the board over Wi-Fi, `--token` or `GROKFACE_TOKEN` adds the token if you set one, and `--usb` uses the cable even when `GROKFACE_HOST` is set. `host/test/run.sh` runs the CLI against a pretend board, so you can check changes to it without hardware.
+Options are `--progress 0..100`, `--ttl SECONDS`, `--motion NAME`, `--exit slideout`, `--port PATH`, `--direct` and `--force`. `--force` closes a PlatformIO monitor that holds the port without asking. `flash --dry-run` builds without uploading. `tour` plays the Bateman set one face at a time. `serve` opens an HTTP bridge on 127.0.0.1 port 8787 and owns the serial port while it runs. When `serve` is running, the other commands go through it. `--host NAME` or `GROKFACE_HOST` sends any face command straight to the board over Wi-Fi, `--token` or `GROKFACE_TOKEN` adds the token if you set one, and `--usb` uses the cable even when `GROKFACE_HOST` is set. `host/test/run.sh` runs the CLI against a pretend board, so you can check changes to it without hardware. `firmware/test/run.sh` runs the firmware timer test on your computer.
 
 ### Faces
 
