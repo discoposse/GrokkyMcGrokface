@@ -67,12 +67,24 @@ pio device monitor
 
 If the upload cannot connect, hold BOOT, tap RST, release BOOT and upload again.
 
+`pio device monitor` keeps the serial port open. Quit it with Ctrl+C before you use the host CLI, or the CLI fails with `Cannot lock port`.
+
 Orientation is set by `LCD_ORIENTATION` in `firmware/include/board_pins.h`. The default is 0x68, which puts the USB port at the bottom of the picture. This is how the board sits in the case. Use 0xA8 if you want the USB port on top, for example on a bench with no case.
 
 ## Host CLI
 
+Run these from the repo root. Node 16 or newer is needed.
+
 ```bash
-cd host && npm install
+cd host
+npm install
+./grokface list
+./grokface ping
+```
+
+`list` should show a port with `303a 1001 Espressif`. `ping` should print a reply like `{"ok":true,"ack":"pong","state":"idle",...}`. Once both work, change the face.
+
+```bash
 ./grokface idle
 ./grokface thinking "Reading the brief"
 ./grokface working "Drafting" --progress 40
@@ -81,12 +93,23 @@ cd host && npm install
 ./grokface error "Sync failed"
 ./grokface sleeping
 ./grokface celebrate
-./grokface ping
 ./grokface brightness 120
+./grokface demo
 ./grokface serve
 ```
 
-Options are `--progress 0..100`, `--ttl SECONDS`, `--port PATH` and `--direct`. `serve` opens an HTTP bridge on 127.0.0.1 port 8787 and owns the serial port while it runs.
+Options are `--progress 0..100`, `--ttl SECONDS`, `--port PATH` and `--direct`. `serve` opens an HTTP bridge on 127.0.0.1 port 8787 and owns the serial port while it runs. When `serve` is running, the other commands go through it.
+
+Each state holds for a while and then the face goes back to idle on its own. `done` and `celebrate` last 20 seconds, `thinking`, `working` and `error` last 5 minutes and `waiting_on_you` lasts 30 minutes. Pass `--ttl` to hold a state longer. After 20 minutes of idle the face goes to sleep. `happy` is an alias for `done`.
+
+### If the face does not change
+
+- `grokface: ... Cannot lock port` means another program has the port open. Quit `pio device monitor`, `screen`, a second `grokface serve` or any serial app, then try again.
+- `No ESP32-S3 (USB 303A:1001) found` means the board is not seen. Use a data USB-C cable, replug it and run `./grokface list` again.
+- `serialport module missing` means `npm install` has not run in `host/`.
+- `timeout waiting for ack from device` means the board is not running the face firmware. Flash it again from `firmware/` with `pio run -t upload`.
+- If `ping` works and the reply shows the new state but the screen looks the same, check the backlight with `./grokface brightness 255`, then tap RST to restart the board.
+- Run any command with `GROKFACE_DEBUG=1` in front to print every line the board sends.
 
 ## Serial protocol
 
