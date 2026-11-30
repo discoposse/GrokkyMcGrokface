@@ -4,3 +4,6 @@ backup/
 *.bin
 .DS_Store
 ._*
+tools/sim/.gfx/
+tools/sim/.gfxsim
+tools/sim/out/
