@@ -7,8 +7,12 @@
 //   grokface serve [--http-port 8787]        (POST /status on 127.0.0.1)
 //   grokface flash [--dry-run] [--force]     (build + upload the firmware, then ping)
 //   grokface monitor                         (watch what the board prints)
+//   grokface wifi setup | status | scan | forget   (firmware 0.3.0 or newer)
 //
-// When `serve` is running, CLI calls go through it. Otherwise the CLI opens the port directly.
+// Where commands go
+//   default                 USB. If `serve` is running, through it. Otherwise the CLI opens the port directly.
+//   --host grokface.local   over Wi-Fi to the board itself (or set GROKFACE_HOST). --usb forces USB.
+//   --token SECRET          only if you set a token in wifi setup (or set GROKFACE_TOKEN)
 'use strict';
 const http = require('http');
 const fs = require('fs');
@@ -50,11 +54,19 @@ function usage(code = 0) {
   grokface flash [--dry-run] [--force] [--port PATH]   build and upload the firmware
   grokface monitor [--port PATH]                       watch what the board prints
   grokface list
-  --force closes a PlatformIO monitor that is holding the port without asking`);
+  grokface wifi setup [--ssid NAME] [--name grokface] [--token SECRET]   save your Wi-Fi on the board (over USB)
+  grokface wifi status [--json]                         is it on Wi-Fi, and at what address
+  grokface wifi scan                                    list the 2.4 GHz networks the board can see
+  grokface wifi forget                                  erase the saved network (over USB)
+  --force closes a PlatformIO monitor that is holding the port without asking
+
+Over Wi-Fi (after wifi setup), add --host to any face command, or set it once:
+  ./grokface --host grokface.local excited "Hello"
+  export GROKFACE_HOST=grokface.local      (then --usb sends over the cable anyway)`);
   process.exit(code);
 }
 
-const BOOL_FLAGS = new Set(['--direct', '--force', '--dry-run', '--yes']);
+const BOOL_FLAGS = new Set(['--direct', '--force', '--dry-run', '--yes', '--usb', '--json']);
 function parseArgs(argv) {
   const opts = { _: [] };
   for (let i = 0; i < argv.length; i++) {
@@ -118,6 +130,7 @@ class Device {
       if (this.pending) setTimeout(() => this.isOpen && this.port.write(this.pending), 60);
       return;
     }
+    if (msg.event) return;   // button, IMU and Wi-Fi events are not replies to a command
     const w = this.waiters.shift();
     if (w) w(msg);
   }
@@ -403,14 +416,229 @@ async function monitor(opts) {
   process.on('SIGINT', () => { console.log('\nStopped watching.'); port.close(() => process.exit(0)); });
 }
 
+// Slow commands need longer than the usual 4 seconds.
+const cmdTimeout = msg => (msg && msg.cmd === 'wifi_scan' ? 15000 : 4000);
+
 async function sendOnce(msg, opts) {
+  const target = netTarget(opts);
+  if (target) return await boardCmd(target, msg, opts);
   if (!opts.direct) {
-    try { return await postToServer(msg, Number(opts['http-port']) || DEFAULT_HTTP_PORT); }
+    try { return await postToServer(msg, Number(opts['http-port']) || DEFAULT_HTTP_PORT, cmdTimeout(msg) + 2000); }
     catch (e) { if (e.code !== 'ECONNREFUSED') throw e; }
   }
   const dev = await openDevice(opts);
-  try { return await dev.send(msg); }
+  try { return await dev.send(msg, cmdTimeout(msg)); }
   finally { await dev.close(); }
+}
+
+// USB only, even when GROKFACE_HOST is set.
+const usbSend = (msg, opts) => sendOnce(msg, { ...opts, host: undefined, usb: true });
+
+// ------------------------------------------------------------------ Wi-Fi target
+// --host beats GROKFACE_HOST, --usb beats both.
+function netTarget(opts) {
+  if (opts.usb) return null;
+  const h = opts.host || process.env.GROKFACE_HOST;
+  if (!h) return null;
+  let u;
+  try { u = new URL(/^https?:\/\//.test(h) ? h : `http://${h}`); }
+  catch { throw new Error(`"${h}" is not an address. Use something like grokface.local or 10.0.0.42`); }
+  return { host: u.hostname, port: Number(u.port) || 80, label: u.port ? `${u.hostname}:${u.port}` : u.hostname };
+}
+
+function netError(e, target) {
+  const where = target.label;
+  const c = e.code || '';
+  let msg;
+  if (c === 'ENOTFOUND' || c === 'EAI_AGAIN') msg = `Could not find ${where} on the network. Use the number address the board shows after it joins Wi-Fi (run ./grokface wifi status with the cable plugged in), or see "Finding the board" in the README.`;
+  else if (c === 'ECONNREFUSED') msg = `${where} is on the network but did not accept the connection. Is it running firmware 0.3.0 or newer? Run ./grokface flash.`;
+  else if (c === 'ETIMEDOUT' || c === 'EHOSTUNREACH' || c === 'ENETUNREACH' || /timeout/i.test(e.message)) msg = `${where} did not answer. Check that the board is on, that this computer is on the same Wi-Fi, and that the router does not keep devices apart ("client isolation" or a guest network).`;
+  else msg = `${where}: ${e.message}`;
+  const err = new Error(msg); err.net = true; return err;
+}
+
+function boardRequest(target, method, urlPath, obj, opts, timeoutMs = 6000) {
+  return new Promise((resolve, reject) => {
+    const body = obj === undefined ? null : JSON.stringify(obj);
+    const headers = {};
+    if (body !== null) { headers['content-type'] = 'application/json'; headers['content-length'] = Buffer.byteLength(body); }
+    const token = opts.token || process.env.GROKFACE_TOKEN;
+    if (token) headers['x-grokface-token'] = token;
+    const req = http.request({ host: target.host, port: target.port, path: urlPath, method, headers, timeout: timeoutMs }, res => {
+      let data = '';
+      res.on('data', c => (data += c));
+      res.on('end', () => {
+        let j; try { j = JSON.parse(data); } catch { return reject(new Error(`${target.label} sent something that is not grokface JSON (HTTP ${res.statusCode}). Is that the right address?`)); }
+        if (res.statusCode === 401) { const err = new Error(`${target.label} wants a token. Add --token or set GROKFACE_TOKEN to the token you chose in wifi setup.`); err.net = true; return reject(err); }
+        resolve(j);
+      });
+    });
+    req.on('timeout', () => req.destroy(Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' })));
+    req.on('error', e => reject(e.net ? e : netError(e, target)));
+    req.end(body === null ? undefined : body);
+  });
+}
+
+const boardCmd = (target, msg, opts) => boardRequest(target, 'POST', '/cmd', msg, opts, cmdTimeout(msg) + 2000);
+const boardStatus = (target, opts, timeoutMs) => boardRequest(target, 'GET', '/status', undefined, opts, timeoutMs);
+
+// ------------------------------------------------------------------ wifi subcommands
+function prompt(question) {
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  return new Promise(r => rl.question(question, a => { rl.close(); r(a.trim()); }));
+}
+
+// Like prompt, but the typing does not show on screen.
+function promptHidden(question) {
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
+  let muted = false;
+  rl._writeToOutput = s => { if (!muted || s.includes(question)) rl.output.write(s); else if (s === '\r\n' || s === '\n') rl.output.write(s); };
+  return new Promise(r => {
+    rl.question(question, a => { rl.close(); r(a); });
+    muted = true;
+  });
+}
+
+const verAtLeast = (v, want) => {
+  const a = String(v || '0').split('.').map(Number), b = want.split('.').map(Number);
+  for (let i = 0; i < 3; i++) { if ((a[i] || 0) !== b[i]) return (a[i] || 0) > b[i]; }
+  return true;
+};
+
+const bars = rssi => (rssi >= -55 ? 'strong' : rssi >= -67 ? 'good' : rssi >= -78 ? 'weak' : 'very weak');
+
+const REASONS = {
+  wrong_password: 'The board found the network but the password did not work. Run ./grokface wifi setup again and check the password (capital letters count).',
+  network_not_found: 'The board could not see that network. It only works with 2.4 GHz Wi-Fi. Check the name, move it closer to the router, or turn on 2.4 GHz in your router settings.',
+  disconnected: 'The router turned the board away. Check for a device limit or MAC address filter on the router.',
+};
+
+function printWifi(w, where) {
+  if (!w) { console.log('This firmware has no Wi-Fi. Run ./grokface flash to update it to 0.3.0 or newer.'); return; }
+  if (w.status === 'off') { console.log('Wi-Fi is off. No network is saved. Run ./grokface wifi setup to add one.'); return; }
+  console.log(`Network   ${w.ssid || '?'}`);
+  console.log(`Status    ${w.status}`);
+  if (w.ip) console.log(`Address   http://${w.host}/   or   http://${w.ip}/`);
+  else console.log(`Name      ${w.host}`);
+  if (w.rssi !== undefined) console.log(`Signal    ${bars(w.rssi)} (${w.rssi} dBm)`);
+  console.log(`Token     ${w.token ? 'yes (send it with --token or GROKFACE_TOKEN)' : 'none'}`);
+  if (w.reason && REASONS[w.reason]) console.log(`\n${REASONS[w.reason]}`);
+  if (where) console.log(`(asked ${where})`);
+}
+
+async function usbBoard(opts) {
+  const ack = await usbSend({ cmd: 'ping' }, opts);
+  if (!ack || !ack.ok) throw new Error('The board did not answer over USB.');
+  if (!verAtLeast(ack.v, '0.3.0') || !ack.wifi) {
+    const err = new Error(`The board runs firmware ${ack.v || 'unknown'}. Wi-Fi needs 0.3.0 or newer. Run ./grokface flash first, then try again.`);
+    throw err;
+  }
+  return ack;
+}
+
+async function wifi(opts) {
+  const sub = opts._[1] || 'status';
+  if (sub === 'setup') return wifiSetup(opts);
+  if (sub === 'status') {
+    const target = netTarget(opts);
+    let w, where;
+    if (target) { const st = await boardStatus(target, opts); w = st.wifi; where = `over Wi-Fi at ${target.label}`; if (opts.json) return console.log(JSON.stringify(st)); }
+    else {
+      const st = await usbSend({ cmd: 'wifi_status' }, opts);
+      if (!st.ok) { console.log('This firmware has no Wi-Fi. Run ./grokface flash to update it to 0.3.0 or newer.'); process.exit(1); }
+      if (opts.json) return console.log(JSON.stringify(st));
+      w = st.wifi; where = 'over USB';
+    }
+    printWifi(w, where);
+    return;
+  }
+  if (sub === 'scan') {
+    if (!netTarget(opts)) await usbBoard(opts);
+    console.log('Looking for Wi-Fi networks. This takes a few seconds.');
+    const r = await sendOnce({ cmd: 'wifi_scan' }, opts);
+    if (!r.ok) throw new Error(`scan failed (${r.err})`);
+    if (!r.networks.length) console.log('No networks found. The board only sees 2.4 GHz Wi-Fi.');
+    r.networks.forEach((n, i) => console.log(`${String(i + 1).padStart(2)}. ${n.ssid}   ${bars(n.rssi)}${n.open ? '   open, no password' : ''}`));
+    return;
+  }
+  if (sub === 'forget') {
+    await usbBoard(opts);
+    const r = await usbSend({ cmd: 'wifi_forget' }, opts);
+    if (!r.ok) throw new Error(`forget failed (${r.err})`);
+    console.log('Done. The board forgot the Wi-Fi network and turned Wi-Fi off. USB works as before.');
+    return;
+  }
+  console.error(`unknown wifi command "${sub}". Use setup, status, scan or forget.`);
+  process.exit(1);
+}
+
+async function wifiSetup(opts) {
+  const tty = process.stdin.isTTY;
+  console.log('Wi-Fi setup. Keep the board plugged in with the USB-C cable for this step.\n');
+  const ping = await usbBoard(opts);
+  console.log(`Found the board (firmware ${ping.v}).`);
+
+  let ssid = opts.ssid;
+  if (!ssid) {
+    if (!tty) throw new Error('Add --ssid "Your network name" (no keyboard here to ask).');
+    console.log('Looking for Wi-Fi networks the board can see. This takes a few seconds.');
+    let nets = [];
+    try { const r = await usbSend({ cmd: 'wifi_scan' }, opts); nets = (r && r.networks) || []; } catch {}
+    if (nets.length) {
+      nets.forEach((n, i) => console.log(`${String(i + 1).padStart(2)}. ${n.ssid}   ${bars(n.rssi)}${n.open ? '   open, no password' : ''}`));
+      console.log('Only 2.4 GHz networks show up here. If yours is missing, see "Troubleshooting" in the README.\n');
+    } else console.log('The board did not see any networks. You can still type the name.\n');
+    const a = await prompt(nets.length ? 'Type the number of your network, or its name: ' : 'Network name: ');
+    ssid = /^\d+$/.test(a) && nets[Number(a) - 1] ? nets[Number(a) - 1].ssid : a;
+  }
+  if (!ssid) throw new Error('No network name given.');
+
+  let pass = opts.password !== undefined ? opts.password : process.env.GROKFACE_WIFI_PASSWORD;
+  if (pass === undefined) {
+    if (!tty) throw new Error('Set GROKFACE_WIFI_PASSWORD for the password (no keyboard here to ask).');
+    pass = await promptHidden(`Password for "${ssid}" (it will not show as you type, leave empty if there is none): `);
+  }
+  if (pass && (pass.length < 8 || pass.length > 63)) throw new Error('Wi-Fi passwords are 8 to 63 characters. Check it and run wifi setup again.');
+
+  const host = (opts.name || 'grokface').toLowerCase();
+  if (!/^[a-z0-9]([a-z0-9-]{0,29}[a-z0-9])?$/.test(host)) throw new Error('--name can use letters, numbers and dashes, up to 31 characters.');
+  const token = opts.token || '';
+  if (token.length > 32) throw new Error('--token can be up to 32 characters.');
+
+  const r = await usbSend({ cmd: 'wifi_set', ssid, pass, host, token }, opts);
+  if (!r.ok) throw new Error(`The board did not save it (${r.err}).`);
+  console.log(`\nSaved on the board. It is joining "${ssid}" now. Watch the screen.`);
+
+  let w = r.wifi;
+  const t0 = Date.now();
+  while (Date.now() - t0 < 35000) {
+    await sleep(1000);
+    try { const st = await usbSend({ cmd: 'wifi_status' }, opts); if (st.ok) w = st.wifi; } catch {}
+    if (w.status === 'connected' || w.status === 'failed') break;
+    process.stdout.write('.');
+  }
+  process.stdout.write('\n');
+  if (w.status !== 'connected') {
+    console.log(`It did not join yet. ${REASONS[w.reason] || 'Check the network name and password, then run ./grokface wifi setup again.'}`);
+    console.log('It keeps trying every 30 seconds, so if you fix the router side it joins on its own.');
+    process.exit(1);
+  }
+  console.log(`Connected. The board is at http://${w.host}/ (number address ${w.ip}).`);
+
+  // Can this computer reach it?
+  const tryReach = async label => { try { const st = await boardStatus(netTarget({ host: label }), { token }, 4000); return st && st.ok; } catch { return false; } };
+  let use = w.host;
+  if (await tryReach(w.host)) console.log(`This computer can reach ${w.host}.`);
+  else if (await tryReach(w.ip)) { use = w.ip; console.log(`This computer can reach ${w.ip} but not the name ${w.host} yet. The name often starts working a minute later. Use the number address until then.`); }
+  else { console.log(`This computer cannot reach the board over Wi-Fi. Check that it is on the same network, and see "Troubleshooting" in the README.`); process.exit(1); }
+
+  const tok = token ? ` --token ${token}` : '';
+  console.log(`\nTry it without the cable:
+  ./grokface --host ${use}${tok} excited "Hello over Wi-Fi"
+  open http://${use}/        (a page with a button per face)
+
+To make Wi-Fi the default in this Terminal window:
+  export GROKFACE_HOST=${use}${token ? `\n  export GROKFACE_TOKEN=${token}` : ''}`);
 }
 
 async function serve(opts) {
@@ -433,7 +661,7 @@ async function serve(opts) {
       let msg;
       try { msg = JSON.parse(body); } catch { return json(res, 400, { ok: false, err: 'bad_json' }); }
       if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return json(res, 400, { ok: false, err: 'not_object' });
-      try { json(res, 200, await (await device()).send(msg)); }
+      try { json(res, 200, await (await device()).send(msg, cmdTimeout(msg))); }
       catch (e) { if (dev) { await dev.close().catch(() => {}); dev = null; } json(res, 502, { ok: false, err: e.message }); }
     });
   });
@@ -475,13 +703,14 @@ async function demo(opts, steps) {
 (async () => {
   const opts = parseArgs(process.argv.slice(2));
   const cmd = opts._[0];
-  if (!cmd || opts.help) usage(cmd ? 0 : 1);
+  if (!cmd || opts.help) usage(opts.help ? 0 : 1);
   try {
     if (cmd === 'serve') return await serve(opts);
     if (cmd === 'flash') return await flash(opts);
     if (cmd === 'monitor') return await monitor(opts);
     if (cmd === 'demo') return await demo(opts);
     if (cmd === 'tour') return await demo({ delay: 4, ...opts }, TOUR);
+    if (cmd === 'wifi') return await wifi(opts);
     if (cmd === 'list') {
       const { SerialPort } = serialLib();
       for (const p of await SerialPort.list()) console.log(p.path, p.vendorId || '', p.productId || '', p.manufacturer || '');
@@ -492,6 +721,7 @@ async function demo(opts, steps) {
     process.exit(ack && ack.ok ? 0 : 1);
   } catch (e) {
     if (e.handled) process.exit(1);
+    if (e.net) { console.error(`grokface: ${e.message}`); process.exit(1); }
     let hint = '';
     if (isBusy(e)) hint = '\nAnother program is using the board. Run ./grokface ping to see which one.';
     else if (/timeout waiting for ack/i.test(e.message)) hint = '\nThe board did not answer. Replug it, or reflash it from firmware/ with: pio run -t upload';
