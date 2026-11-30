@@ -233,7 +233,10 @@ async function demo(opts) {
     console.log(JSON.stringify(ack));
     process.exit(ack && ack.ok ? 0 : 1);
   } catch (e) {
-    console.error(`grokface: ${e.message}`);
+    let hint = '';
+    if (/lock port|Resource busy|Resource temporarily unavailable/i.test(e.message)) hint = '\nThe serial port is in use. Quit pio device monitor, screen, another grokface serve or any serial app, then try again.';
+    else if (/timeout waiting for ack/i.test(e.message)) hint = '\nThe board did not answer. Replug it, or reflash it from firmware/ with: pio run -t upload';
+    console.error(`grokface: ${e.message}${hint}`);
     process.exit(1);
   }
 })();
