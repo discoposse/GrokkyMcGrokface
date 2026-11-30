@@ -53,3 +53,11 @@ static const int BRIGHTNESS_STEPS[] = {255, 170, 90, 35};
 #define GLANCE_MAX_GAP_MS   11000
 #define OOOH_LOOP_S         6.0f                  // the oooh sequence replays this often
 #define SWEAT_PERIOD_S      2.2f                  // one sweat drop slides down per period
+
+// ---- Wi-Fi (optional). Nothing here is secret: the network name and password are sent once over USB
+// with `./grokface wifi setup` and saved in the board's flash (NVS), never in this repo.
+#define WIFI_DEFAULT_HOST       "grokface"            // board answers at grokface.local
+#define WIFI_CONNECT_TIMEOUT_MS 20000                 // give up on a join attempt after this, show the "no Wi-Fi" face
+#define WIFI_RETRY_MS           30000                 // then try again this often, forever
+#define WIFI_ANNOUNCE_MS        15000                 // how long the address stays on screen after joining
+#define HTTP_PORT               80
