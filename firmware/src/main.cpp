@@ -8,22 +8,16 @@
 #include <SPI.h>
 #include <math.h>
 #include <Adafruit_GFX.h>
-#include <Fonts/FreeSans9pt7b.h>
 #include <ArduinoJson.h>
 #include <Wire.h>
 #include "board_pins.h"
 #include "config.h"
 #include "face_style.h"
+#include "face_render.h"
 
-#define FW_VERSION "0.1.0"
+#define FW_VERSION "0.2.0"
 
-#if PLATE_ENABLED
-#define COL_FACEBG COL_PLATE
-#else
-#define COL_FACEBG COL_BG
-#endif
-
-static GFXcanvas16 *cv = nullptr;
+GFXcanvas16 *cv = nullptr;
 
 // ------------------------------------------------------------------ events (IMU + BOOT button)
 enum Evt : uint8_t { EV_NONE, EV_TAP, EV_DOUBLE_TAP, EV_SHAKE };
@@ -140,47 +134,54 @@ static void lcd_init() {
   lcd_cmd(0x29); delay(50);           // DISPON
 }
 
-static uint8_t pushBuf[LCD_W * 2 * 10];
+// Push only the 10-row bands that changed since the last frame. The canvas is
+// an off-screen sprite, so the panel never shows a half-drawn frame.
+#define BAND_ROWS 10
+#define N_BANDS ((LCD_H + BAND_ROWS - 1) / BAND_ROWS)
+static uint8_t pushBuf[LCD_W * 2 * BAND_ROWS];
+static uint32_t bandHash[N_BANDS];
+static bool bandValid = false;
+static uint32_t framesPushed = 0, bandsPushed = 0;
+static uint32_t hashBand(const uint16_t *p, int n) {
+  uint32_t h = 2166136261u;
+  const uint32_t *q = (const uint32_t *)p;
+  for (int i = 0; i < n / 2; i++) { h ^= q[i]; h *= 16777619u; }
+  return h;
+}
 static void lcd_push_frame() {
   const uint16_t *fb = cv->getBuffer();
-  lcd_set_window(0, 0, LCD_W, LCD_H);
-  digitalWrite(PIN_LCD_DC, HIGH);
-  digitalWrite(PIN_LCD_CS, LOW);
-  for (int y = 0; y < LCD_H; y += 10) {
-    int rows = min(10, LCD_H - y);
-    int n = rows * LCD_W;
+  for (int b = 0; b < N_BANDS; b++) {
+    int y = b * BAND_ROWS, rows = min(BAND_ROWS, LCD_H - y), n = rows * LCD_W;
     const uint16_t *src = fb + y * LCD_W;
-    for (int i = 0; i < n; i++) {
-      uint16_t v = src[i];
-      pushBuf[2 * i] = v >> 8;
-      pushBuf[2 * i + 1] = v & 0xFF;
-    }
+    uint32_t h = hashBand(src, n);
+    if (bandValid && h == bandHash[b]) continue;
+    bandHash[b] = h; bandsPushed++;
+    lcd_set_window(0, y, LCD_W, rows);
+    digitalWrite(PIN_LCD_DC, HIGH);
+    digitalWrite(PIN_LCD_CS, LOW);
+    for (int i = 0; i < n; i++) { uint16_t v = src[i]; pushBuf[2 * i] = v >> 8; pushBuf[2 * i + 1] = v & 0xFF; }
     SPI.writeBytes(pushBuf, n * 2);
+    digitalWrite(PIN_LCD_CS, HIGH);
   }
-  digitalWrite(PIN_LCD_CS, HIGH);
+  bandValid = true; framesPushed++;
 }
 
-// ------------------------------------------------------------------ state
-enum FaceState : uint8_t { ST_IDLE, ST_THINKING, ST_WORKING, ST_WAITING, ST_DONE, ST_ERROR, ST_SLEEPING, ST_CELEBRATE, ST_COUNT };
-static const char *STATE_NAMES[ST_COUNT] = {"idle", "thinking", "working", "waiting_on_you", "done", "error", "sleeping", "celebrate"};
-static const char *STATE_TEXT[ST_COUNT] = {"", "Thinking", "Working", "Waiting on you", "Done", "Something went wrong", "", ""};
 
+// ------------------------------------------------------------------ state
 static FaceState state = ST_IDLE;
 static uint32_t stateSince = 0, lastMsg = 0, holdMs = 0;
+static Motion motion = MO_NONE; static uint32_t motionStart = 0;
+static ExitMotion exitMotion = EX_NONE;
+static bool exiting = false; static FaceState exitState = ST_IDLE; static uint32_t exitStateSince = 0, exitStart = 0;
 static int progress = -1;
 static char lines[2][72];
 static int nLines = 0;
 static int blActive = BL_ACTIVE_DEFAULT;
 static float blCur = 0;
+static Reaction rxKind = RX_NONE;
+static uint32_t rxStart = 0;
+static void startReaction(Reaction r) { rxKind = r; rxStart = millis(); }
 
-static int parseState(const char *s) {
-  for (int i = 0; i < ST_COUNT; i++) if (!strcmp(s, STATE_NAMES[i])) return i;
-  if (!strcmp(s, "waiting") || !strcmp(s, "waiting_on_eric") || !strcmp(s, "attention")) return ST_WAITING;
-  if (!strcmp(s, "sleep")) return ST_SLEEPING;
-  if (!strcmp(s, "happy")) return ST_DONE;
-  if (!strcmp(s, "nice") || !strcmp(s, "react_nice")) return ST_CELEBRATE;
-  return -1;
-}
 
 // UTF-8 -> printable ASCII (GFX fonts cover 0x20..0x7E)
 static void sanitize(const char *in, char *out, size_t cap) {
@@ -208,12 +209,6 @@ static void sanitize(const char *in, char *out, size_t cap) {
     p++;                                   // stray control/continuation byte
   }
   out[o] = 0;
-}
-
-static int textW(const char *s) {
-  int16_t x1, y1; uint16_t w, h;
-  cv->getTextBounds(s, 0, 40, &x1, &y1, &w, &h);
-  return w;
 }
 
 static void wrapText(const char *raw) {
@@ -258,25 +253,32 @@ static void wrapText(const char *raw) {
   for (int i = 0; i < 2; i++) lines[i][71] = 0;
 }
 
-static uint32_t defaultHold(FaceState s) {
-  switch (s) {
-    case ST_IDLE: case ST_SLEEPING: return 0;
-    case ST_DONE: return DONE_HOLD_MS;
-    case ST_WAITING: return WAITING_HOLD_MS;
-    case ST_CELEBRATE: return DONE_HOLD_MS;
-    default: return ACTIVE_HOLD_MS;
-  }
-}
+static void startMotion(Motion m) { motion = m; motionStart = millis(); }
 
-static void setState(FaceState s, const char *text, int prog, uint32_t ttlMs) {
+// mo / ex = MO_AUTO / EX_AUTO picks the state's default
+static void setState(FaceState s, const char *text, int prog, uint32_t ttlMs, Motion mo = MO_AUTO, ExitMotion ex = EX_AUTO) {
+  uint32_t now = millis();
+  bool changed = (s != state);
+  // the leaving face slides out first if its exit motion says so
+  if (changed && exitMotion == EX_SLIDEOUT) {
+    exiting = true; exitState = state; exitStateSince = stateSince; exitStart = now;
+  }
+  stateSince = now;                            // any message refreshes the hold timer
   state = s;
-  stateSince = millis();
   wrapText(text ? text : STATE_TEXT[s]);
   progress = prog;
   holdMs = ttlMs ? ttlMs : defaultHold(s);
+  exitMotion = (ex == EX_AUTO) ? defaultExit(s) : ex;
+  Motion m = (mo == MO_AUTO) ? defaultMotion(s) : mo;
+  if (exiting && m == MO_NONE) m = MO_SLIDE;   // come back in after a slide-out
+  if (changed || mo != MO_AUTO) {
+    motion = m;
+    motionStart = exiting ? exitStart + (uint32_t)(SLIDEOUT_S * 1000) : now;
+  }
 }
 
 static void checkTimeouts(uint32_t now) {
+  if (exiting && now - exitStart > (uint32_t)(SLIDEOUT_S * 1000)) exiting = false;
   if (holdMs && state != ST_IDLE && state != ST_SLEEPING && now - stateSince > holdMs) {
     setState(ST_IDLE, nullptr, -1, 0);
   } else if (state == ST_IDLE && now - stateSince > SLEEP_AFTER_MS) {
@@ -318,8 +320,22 @@ static void handleLine(char *line) {
     replyErr("unknown_cmd"); return;
   }
 
+  int mo = MO_AUTO, ex = EX_AUTO;
+  const char *ms = doc["motion"] | (const char *)nullptr;
+  if (ms) { mo = parseMotion(ms); if (mo < 0) { replyErr("unknown_motion"); return; } }
+  const char *xs = doc["exit"] | (const char *)nullptr;
+  if (xs) { ex = parseExit(xs); if (ex < 0) { replyErr("unknown_exit"); return; } }
+
   const char *st = doc["state"] | (const char *)nullptr;
-  if (!st) { replyErr("missing_state"); return; }
+  if (!st) {
+    // {"motion":"shake"} on its own plays a motion on the current face
+    if (ms) {
+      startMotion(mo == MO_AUTO ? defaultMotion(state) : (Motion)mo); if (xs) exitMotion = (ExitMotion)ex;
+      lastMsg = millis();
+      JsonDocument d; d["ok"] = true; d["ack"] = "motion"; d["motion"] = MOTION_NAMES[motion]; reply(d); return;
+    }
+    replyErr("missing_state"); return;
+  }
   int s = parseState(st);
   if (s < 0) { replyErr("unknown_state"); return; }
 
@@ -329,13 +345,15 @@ static void handleLine(char *line) {
   uint32_t ttl = (uint32_t)(doc["ttl"] | 0) * 1000UL;
 
   lastMsg = millis();
-  setState((FaceState)s, text, prog, ttl);
+  setState((FaceState)s, text, prog, ttl, (Motion)mo, (ExitMotion)ex);
   JsonDocument d;
   d["ok"] = true;
   d["ack"] = STATE_NAMES[s];
   if (prog >= 0) d["progress"] = prog;
+  if (motion != MO_NONE) d["motion"] = MOTION_NAMES[motion];
   reply(d);
 }
+
 
 static char rx[RX_MAX];
 static size_t rxLen = 0;
@@ -355,243 +373,23 @@ static void pollSerial() {
   }
 }
 
-// ------------------------------------------------------------------ drawing
-static inline float lerpf(float a, float b, float t) { return a + (b - a) * t; }
-static uint16_t mix565(uint16_t a, uint16_t b, float t) {
-  t = constrain(t, 0.0f, 1.0f);
-  int ar = (a >> 11) & 31, ag = (a >> 5) & 63, ab = a & 31;
-  int br = (b >> 11) & 31, bg = (b >> 5) & 63, bb = b & 31;
-  return ((int)lerpf(ar, br, t) << 11) | ((int)lerpf(ag, bg, t) << 5) | (int)lerpf(ab, bb, t);
-}
-
-static void thickLine(float x0, float y0, float x1, float y1, int th, uint16_t c) {
-  float dx = x1 - x0, dy = y1 - y0;
-  int n = max(1, (int)(sqrtf(dx * dx + dy * dy) / 1.5f));
-  for (int i = 0; i <= n; i++) {
-    float t = (float)i / n;
-    cv->fillCircle(lroundf(x0 + dx * t), lroundf(y0 + dy * t), th / 2, c);
-  }
-}
-
-// angles in degrees, 0 = right, 90 = down (screen coords)
-static void thickArc(float cx, float cy, float r, float a0, float a1, int th, uint16_t c) {
-  float r0 = a0 * DEG_TO_RAD, r1 = a1 * DEG_TO_RAD;
-  int n = max(6, (int)(fabsf(r1 - r0) * r / 1.5f));
-  for (int i = 0; i <= n; i++) {
-    float a = r0 + (r1 - r0) * i / n;
-    cv->fillCircle(lroundf(cx + r * cosf(a)), lroundf(cy + r * sinf(a)), th / 2, c);
-  }
-}
-
-static void pill(float cx, float cy, float w, float h, uint16_t c) {
-  int iw = max(2, (int)lroundf(w)), ih = max(3, (int)lroundf(h));
-  int r = (min(iw, ih) / 2) * EYE_ROUNDNESS / 100;
-  cv->fillRoundRect(lroundf(cx - iw / 2.0f), lroundf(cy - ih / 2.0f), iw, ih, r, c);
-}
-
-enum EyeKind { EK_PILL, EK_HAPPY, EK_CLOSED, EK_X, EK_SPIRAL };
-enum MouthKind { MK_NONE, MK_SMALL, MK_BIG, MK_FLAT, MK_O, MK_WAVY, MK_SMIRK, MK_PUCKER };
-struct Pose { float dx, dy, ws, hs; };
-static Pose cur = {0, 0, 1, 1};
-
-static uint32_t nextBlink = 3000, blinkStart = 0;
-static float blinkFactor(uint32_t now) {
-  if (!blinkStart && now >= nextBlink) blinkStart = now ? now : 1;
-  if (blinkStart) {
-    uint32_t e = now - blinkStart;
-    if (e >= BLINK_MS) { blinkStart = 0; nextBlink = now + random(BLINK_MIN_GAP_MS, BLINK_MAX_GAP_MS); return 1; }
-    float p = (float)e / BLINK_MS;
-    float tri = p < 0.5f ? p * 2 : (1 - p) * 2;
-    return 1.0f - 0.92f * tri;
-  }
-  return 1;
-}
-
-enum Reaction : uint8_t { RX_NONE, RX_POKE, RX_WAKE, RX_DIZZY };
-static Reaction rxKind = RX_NONE;
-static uint32_t rxStart = 0;
-static void startReaction(Reaction r) { rxKind = r; rxStart = millis(); }
-
 static void emitEvent(const char *name, int extra = -1) {
   JsonDocument d; d["event"] = name;
   if (extra >= 0) d["brightness"] = extra;
   reply(d);
 }
 
+
 static void render(uint32_t now) {
-  float g = now / 1000.0f;
-  float st = (now - stateSince) / 1000.0f;
-  float breath = sinf(g * TWO_PI / BREATH_PERIOD_S);
-  float bob = breath * BREATH_AMP_PX;
-
-  Pose tgt = {0, 0, 1, 1};
-  float celTilt = 0, celHL = 1, celHR = 1;
-  bool celeb = false;
-  EyeKind ek = EK_PILL;
-  MouthKind mk = MK_SMALL;
-  bool doBlink = true;
-
-  switch (state) {
-    case ST_IDLE: break;
-    case ST_THINKING:
-      tgt = {9 + 3 * sinf(g * 0.7f), -9, 0.95f, 0.85f}; mk = MK_FLAT; break;
-    case ST_WORKING:
-      tgt = {10 * sinf(g * 1.3f), 3, 1.0f, 0.62f}; mk = MK_FLAT; break;
-    case ST_WAITING:
-      tgt = {0, -3, 1.08f, 1.18f}; mk = MK_O;
-      bob -= fabsf(sinf(g * PI / 1.4f)) * 4; break;
-    case ST_DONE:
-    case ST_CELEBRATE:
-      ek = EK_HAPPY; mk = MK_BIG; doBlink = false;
-      if (st < CELEB_S) {
-        // Smug "nice" beat (from the reference GIF): smirk, pucker, release into a slow smug smile with a head tilt.
-        static const float KT[5] = {0, 0.4f, 1.0f, 1.5f, CELEB_S};
-        static const float K_TILT[5] = {-3, 0, 5, 4, 0};
-        static const float K_HL[5] = {0.6f, 0.40f, 0.45f, 0.5f, 0.5f};
-        static const float K_HR[5] = {0.78f, 0.40f, 0.45f, 0.5f, 0.5f};
-        static const float K_DX[5] = {-3, 0, 3, 4, 0};
-        static const float K_POP[5] = {0, -3, 0, 0, 0};
-        int k = 0; while (k < 3 && st >= KT[k + 1]) k++;
-        float u = (st - KT[k]) / (KT[k + 1] - KT[k]); u = u * u * (3 - 2 * u);
-        celTilt = lerpf(K_TILT[k], K_TILT[k + 1], u);
-        celHL = lerpf(K_HL[k], K_HL[k + 1], u);
-        celHR = lerpf(K_HR[k], K_HR[k + 1], u);
-        tgt = {lerpf(K_DX[k], K_DX[k + 1], u), (k == 1) ? -2.0f : 0.0f, k == 1 ? 1.1f : 1.0f, 1};
-        bob += lerpf(K_POP[k], K_POP[k + 1], u);
-        ek = EK_PILL; celeb = true;
-        mk = (st < KT[1]) ? MK_SMIRK : (st < KT[2]) ? MK_PUCKER : MK_BIG;
-      } else {
-        bob -= fabsf(sinf(g * PI * 1.2f)) * 2;
-      }
-      break;
-    case ST_ERROR:
-      ek = EK_X; mk = MK_WAVY; doBlink = false;
-      tgt.dx = st < 1.2f ? 6 * sinf(st * 30) * (1.2f - st) : 0; break;
-    case ST_SLEEPING:
-      ek = EK_CLOSED; mk = MK_NONE; doBlink = false;
-      bob = breath * BREATH_AMP_PX * 1.6f; break;
-    default: break;
-  }
-  // short overlay reactions (poke, wake, dizzy) on top of whatever state is showing
+  RenderIn in;
+  in.now = now; in.state = state; in.stateSince = stateSince;
+  in.motion = motion; in.motionStart = motionStart;
+  in.exiting = exiting; in.exitState = exitState; in.exitStateSince = exitStateSince; in.exitStart = exitStart;
+  in.nLines = nLines; in.lines = lines; in.progress = progress;
+  in.rxKind = rxKind; in.rxStart = rxStart;
+  renderFace(in);
   float rt = (now - rxStart) / 1000.0f;
-  if (rxKind == RX_POKE) {
-    if (rt < POKE_S) { ek = EK_HAPPY; mk = MK_BIG; doBlink = false; bob -= fabsf(sinf(rt * PI / (POKE_S / 2))) * 8; }
-    else rxKind = RX_NONE;
-  } else if (rxKind == RX_WAKE) {
-    if (rt < WAKE_S) { ek = EK_PILL; mk = MK_SMALL; doBlink = false; tgt = {0, -2, 1.12f, 1.18f}; bob -= sinf(rt / WAKE_S * PI) * 5; }
-    else rxKind = RX_NONE;
-  } else if (rxKind == RX_DIZZY) {
-    if (rt < DIZZY_S) { ek = EK_SPIRAL; mk = MK_WAVY; doBlink = false; tgt = {0, 0, 1, 1}; bob += sinf(rt * 14) * 2.5f * (1 - rt / DIZZY_S); celeb = false; }
-    else rxKind = RX_NONE;
-  }
-  cur.dx = (state == ST_ERROR) ? tgt.dx : lerpf(cur.dx, tgt.dx, EASE);
-  cur.dy = lerpf(cur.dy, tgt.dy, EASE);
-  cur.ws = lerpf(cur.ws, tgt.ws, EASE);
-  cur.hs = lerpf(cur.hs, tgt.hs, EASE);
-  float blink = doBlink ? blinkFactor(now) : 1.0f;
-
-  cv->fillScreen(COL_BG);
-
-  // Layout: compact (text/progress present) or full-screen (no text, no bar). Eased between the two.
-  const bool wantFull = (nLines == 0 && progress < 0);
-  static float lt = 0;                       // 0 = compact, 1 = full
-  lt = lerpf(lt, wantFull ? 1.0f : 0.0f, 0.2f);
-  if (fabsf(lt - (wantFull ? 1.0f : 0.0f)) < 0.01f) lt = wantFull ? 1.0f : 0.0f;
-  const float S = lerpf(1.0f, FULL_SCALE, lt);
-  const float cx = SCREEN_CX;
-  const float eyeCY = lerpf(EYE_CY, FULL_EYE_CY, lt);
-  const float mouthCY = lerpf(MOUTH_CY, FULL_MOUTH_CY, lt);
-  const float eSpace = EYE_SPACING * S, eW = EYE_W * S, eH = EYE_H * S, eLine = EYE_LINE_W * S;
-  const int mLine = max(2, (int)lroundf(MOUTH_LINE_W * S));
-
-#if PLATE_ENABLED
-  int pX = lroundf(lerpf(PLATE_X, FULL_PLATE_X, lt)), pW = lroundf(lerpf(PLATE_W, FULL_PLATE_W, lt));
-  int pH = lroundf(lerpf(PLATE_H, FULL_PLATE_H, lt)), pR = lroundf(lerpf(PLATE_R, FULL_PLATE_R, lt));
-  int py = lroundf(lerpf(PLATE_Y, FULL_PLATE_Y, lt)) + (int)lroundf(bob * 0.4f);
-  cv->fillRoundRect(pX, py, pW, pH, pR, COL_PLATE);
-  if (state == ST_WAITING) {
-    uint16_t edge = mix565(COL_PLATE, COL_ACCENT, 0.5f + 0.5f * sinf(g * TWO_PI / 1.6f));
-    cv->drawRoundRect(pX, py, pW, pH, pR, edge);
-    cv->drawRoundRect(pX + 1, py + 1, pW - 2, pH - 2, pR - 1, edge);
-  }
-#endif
-
-  bob *= S;
-  float ey = eyeCY + cur.dy * S + bob;
-  float ex[2] = {cx - eSpace / 2.0f + cur.dx * S, cx + eSpace / 2.0f + cur.dx * S};
-  for (int i = 0; i < 2; i++) {
-    float x = ex[i];
-    float yy = ey + (celeb ? (i ? 1 : -1) * celTilt * 0.5f * S : 0);   // head tilt: one eye higher
-    switch (ek) {
-      case EK_PILL: pill(x, yy + (celeb ? eH * 0.12f : 0), eW * cur.ws, eH * (celeb ? (i ? celHR : celHL) : cur.hs * blink), COL_FG); break;
-      case EK_HAPPY: thickArc(x, ey + eH * 0.25f, eW * 0.75f, 200, 340, eLine, COL_FG); break;
-      case EK_CLOSED: thickArc(x, ey - eH * 0.15f, eW * 0.7f, 25, 155, eLine - 2, COL_DIM); break;
-      case EK_SPIRAL: {
-        float wob = sinf(rt * 14 + i) * 3 * S * (1 - rt / DIZZY_S);
-        for (int k = 0; k < 40; k++) {
-          float f = k / 39.0f, a = f * TWO_PI * 2.2f + rt * 9.0f * (i ? -1 : 1);
-          cv->fillCircle(lroundf(x + wob + f * eW * 0.62f * cosf(a)), lroundf(yy + f * eW * 0.62f * sinf(a)), max(1, (int)lroundf(1.6f * S)), COL_FG);
-        }
-      } break;
-      case EK_X: {
-        float sx = eW * 0.5f;
-        thickLine(x - sx, ey - sx, x + sx, ey + sx, eLine - 1, COL_FG);
-        thickLine(x - sx, ey + sx, x + sx, ey - sx, eLine - 1, COL_FG);
-      } break;
-    }
-  }
-
-  float mx = cx + cur.dx * S * 0.5f, my = mouthCY + bob + cur.dy * S * 0.4f + (celeb ? celTilt * 0.4f * S : 0);
-  switch (mk) {
-    case MK_SMALL: thickArc(mx, my - 12 * S, 14 * S, 40, 140, mLine, COL_DIM); break;
-    case MK_BIG: thickArc(mx, my - 16 * S, 20 * S, 25, 155, mLine + 1, COL_ACCENT); break;
-    case MK_FLAT: cv->fillRoundRect(lroundf(mx - 11 * S), lroundf(my - 2 * S), lroundf(22 * S), mLine, mLine / 2, COL_DIM); break;
-    case MK_O: cv->fillCircle(lroundf(mx), lroundf(my), lroundf(6 * S), COL_DIM); cv->fillCircle(lroundf(mx), lroundf(my), lroundf(3 * S), COL_FACEBG); break;
-    case MK_SMIRK: for (int i = 0; i <= 16; i++) { float uu = i / 8.0f - 1; cv->fillCircle(lroundf(mx + uu * 14 * S), lroundf(my - 6 * S - 4 * S * uu + 3 * S * uu * uu), max(1, mLine / 2), COL_DIM); } break;
-    case MK_PUCKER: cv->fillRoundRect(lroundf(mx - 5 * S), lroundf(my - 4 * S), lroundf(10 * S), lroundf(8 * S), lroundf(3.5f * S), COL_DIM); break;
-    case MK_WAVY: for (int x = -14; x <= 14; x++) cv->fillCircle(lroundf(mx + x * S), lroundf(my + 3 * S * sinf(x * 0.45f)), max(1, mLine / 2), COL_DIM); break;
-    default: break;
-  }
-
-  // state extras (kept sparse on purpose)
-  if (state == ST_THINKING) {
-    const int dx[3] = {30, 42, 54}, dy[3] = {-6, -19, -34}, dr[3] = {3, 4, 6};
-    for (int i = 0; i < 3; i++) {
-      float a = 0.5f + 0.5f * sinf(g * 3.0f - i * 0.9f);
-      cv->fillCircle(lroundf(cx + dx[i] * S), lroundf(eyeCY + dy[i] * S + bob * 0.4f), lroundf(dr[i] * S), mix565(COL_FACEBG, COL_ACCENT, 0.25f + 0.75f * a));
-    }
-  } else if (state == ST_WORKING) {
-    int y = lroundf(mouthCY + 22 * S + bob * 0.4f);
-    int x = lroundf(cx + 40 * S * sinf(g * 2.2f));
-    cv->fillRoundRect(x - lroundf(13 * S), y, lroundf(26 * S), lroundf(4 * S), lroundf(2 * S), COL_ACCENT);
-  } else if (state == ST_SLEEPING) {
-    cv->setFont(nullptr);
-    for (int i = 0; i < 3; i++) {
-      float ph = fmodf(g * 0.3f + i / 3.0f, 1.0f);
-      cv->setTextSize(ph < 0.5f ? 1 : 2);
-      cv->setTextColor(mix565(COL_DIM, COL_FACEBG, ph));
-      cv->setCursor(lroundf(cx + (18 + ph * 26) * S), lroundf(eyeCY + (12 - ph * 40) * S));
-      cv->print('z');
-    }
-    cv->setTextSize(1);
-  }
-
-  // status text
-  cv->setFont(&FreeSans9pt7b);
-  cv->setTextSize(1);
-  cv->setTextColor(state == ST_SLEEPING ? COL_DIM : COL_TEXT);
-  for (int i = 0; i < nLines; i++) {
-    int w = textW(lines[i]);
-    int y = (nLines == 1) ? TEXT_Y_SINGLE : (i == 0 ? TEXT_Y1 : TEXT_Y2);
-    cv->setCursor(SCREEN_CX - w / 2, y);
-    cv->print(lines[i]);
-  }
-
-  if (progress >= 0) {
-    cv->fillRoundRect(PROG_X, PROG_Y, PROG_W, PROG_H, PROG_H / 2, COL_TRACK);
-    int w = PROG_W * progress / 100;
-    if (w > 0) cv->fillRoundRect(PROG_X, PROG_Y, max(w, PROG_H), PROG_H, PROG_H / 2, COL_ACCENT);
-  }
+  if ((rxKind == RX_POKE && rt >= POKE_S) || (rxKind == RX_WAKE && rt >= WAKE_S) || (rxKind == RX_DIZZY && rt >= DIZZY_S)) rxKind = RX_NONE;
 }
 
 // ------------------------------------------------------------------ main

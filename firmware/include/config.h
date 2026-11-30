@@ -4,6 +4,8 @@
 #define ACTIVE_HOLD_MS      (5UL * 60 * 1000)     // thinking/working/error fall back to idle after this with no new message
 #define WAITING_HOLD_MS     (30UL * 60 * 1000)    // waiting_on_you holds longer
 #define DONE_HOLD_MS        (20UL * 1000)         // done shows briefly, then idle
+#define REACT_HOLD_MS       (20UL * 1000)         // oooh, excited, grin: short reactions
+#define EXPR_HOLD_MS        (60UL * 1000)         // confused, smug, stare, nervous, blank, smirk
 #define SLEEP_AFTER_MS      (20UL * 60 * 1000)    // idle this long -> sleeping
 #define BL_ACTIVE_DEFAULT   255                   // backlight 0..255
 #define BL_SLEEP            40
@@ -33,3 +35,21 @@ static const int BRIGHTNESS_STEPS[] = {255, 170, 90, 35};
 #define POKE_S   0.8f
 #define WAKE_S   0.7f
 #define DIZZY_S  2.4f
+
+// ---- Motion layer (seconds) ----
+#define WHOOSH_S            0.60f                 // slide in from off-screen left with overshoot
+#define WHOOSH_OVERSHOOT    2.2f                  // easeOutBack strength, higher = bigger overshoot
+#define SLIDE_S             0.45f                 // gentle slide in, no overshoot
+#define SLIDEOUT_S          0.38f                 // exit to the right before the next state shows
+#define SHAKE_S             0.90f
+#define BOUNCE_S            1.10f
+#define LEAN_S              1.20f
+#define NOD_S               0.90f
+
+// ---- Idle and expression timing ----
+#define GLANCE_S            1.10f                 // idle glance to one side and back
+#define GLANCE_PX           9.0f
+#define GLANCE_MIN_GAP_MS   5000
+#define GLANCE_MAX_GAP_MS   11000
+#define OOOH_LOOP_S         6.0f                  // the oooh sequence replays this often
+#define SWEAT_PERIOD_S      2.2f                  // one sweat drop slides down per period
