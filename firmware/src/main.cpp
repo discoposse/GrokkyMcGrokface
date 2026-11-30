@@ -1,7 +1,10 @@
 // grokface firmware: animated status face for Grok Bot.
-// Protocol: newline-delimited JSON over USB CDC (115200).
+// Protocol: newline-delimited JSON over USB CDC (115200), or the same JSON over Wi-Fi (POST /cmd).
 //   {"state":"working","text":"Drafting the brief","progress":40,"ttl":120}
 //   {"cmd":"ping"}   {"cmd":"brightness","value":180}
+//   {"cmd":"wifi_status"}   {"cmd":"wifi_scan"}                       (USB or Wi-Fi)
+//   {"cmd":"wifi_set","ssid":"Home","pass":"...","host":"grokface","token":""}   (USB only)
+//   {"cmd":"wifi_forget"}                                             (USB only)
 // Reply: one JSON line, e.g. {"ok":true,"ack":"working","progress":40}
 
 #include <Arduino.h>
@@ -10,12 +13,17 @@
 #include <Adafruit_GFX.h>
 #include <ArduinoJson.h>
 #include <Wire.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
+#include <Preferences.h>
 #include "board_pins.h"
 #include "config.h"
 #include "face_style.h"
 #include "face_render.h"
+#include "web_page.h"
 
-#define FW_VERSION "0.2.0"
+#define FW_VERSION "0.3.0"
 
 GFXcanvas16 *cv = nullptr;
 
@@ -287,7 +295,15 @@ static void checkTimeouts(uint32_t now) {
 }
 
 // ------------------------------------------------------------------ serial
-static void reply(JsonDocument &d) { serializeJson(d, Serial); Serial.print('\n'); }
+// Replies go to USB, or into a string when the command came in over Wi-Fi.
+static String *replyCapture = nullptr;
+static bool fromNet = false;
+static void reply(JsonDocument &d) {
+  if (replyCapture) { replyCapture->clear(); serializeJson(d, *replyCapture); replyCapture->concat('\n'); return; }
+  serializeJson(d, Serial); Serial.print('\n');
+}
+static void wifiFill(JsonObject w);
+static bool wifiCommand(const char *cmd, JsonDocument &doc);
 static void replyErr(const char *err) {
   JsonDocument d; d["ok"] = false; d["err"] = err; reply(d);
 }
@@ -301,6 +317,7 @@ static void replyStatus(const char *ackName) {
   d["imu"] = imuOk;
   d["imu_who"] = (int)imuWho;
   d["v"] = FW_VERSION;
+  wifiFill(d["wifi"].to<JsonObject>());
   reply(d);
 }
 
@@ -317,6 +334,7 @@ static void handleLine(char *line) {
       blActive = constrain((int)(doc["value"] | 255), 0, 255);
       replyStatus("brightness"); return;
     }
+    if (wifiCommand(cmd, doc)) return;
     replyErr("unknown_cmd"); return;
   }
 
@@ -373,10 +391,284 @@ static void pollSerial() {
   }
 }
 
+static const char *lastEvent = nullptr; static uint32_t lastEventAt = 0;
 static void emitEvent(const char *name, int extra = -1) {
+  lastEvent = name; lastEventAt = millis();       // also shown in GET /status for Wi-Fi clients
   JsonDocument d; d["event"] = name;
   if (extra >= 0) d["brightness"] = extra;
+  serializeJson(d, Serial); Serial.print('\n');  // events always go to USB
+}
+
+// ------------------------------------------------------------------ Wi-Fi (optional)
+// Off until `./grokface wifi setup` stores a network over USB. USB keeps working the same either way.
+// Once joined, the board answers at http://<host>.local/ with the same JSON as USB:
+//   POST /cmd   one JSON command, reply is the same JSON line USB would print
+//   GET  /status  ping reply plus Wi-Fi details and the last button/IMU event
+//   GET  /        a small page with a button per face
+enum WifiPhase : uint8_t { WF_OFF, WF_CONNECTING, WF_UP, WF_FAILED };
+static const char *WIFI_PHASE_NAMES[] = {"off", "connecting", "connected", "failed"};
+static Preferences prefs;
+static WebServer web(HTTP_PORT);
+static WifiPhase wfPhase = WF_OFF;
+static char wfSsid[33] = "", wfPass[65] = "", wfHost[32] = WIFI_DEFAULT_HOST, wfToken[33] = "";
+static uint32_t wfSince = 0, wfAnnounceAt = 0;
+static volatile uint8_t wfReason = 0;           // last disconnect reason from the Wi-Fi driver
+static bool wfAnnounce = false, webStarted = false, wfEventsHooked = false;
+
+static const char *wifiReasonName(uint8_t r) {
+  switch (r) {
+    case 0: return "";
+    case 201: case 210: case 211: case 212: return "network_not_found";   // NO_AP_FOUND and its variants
+    case 2: case 15: case 202: case 204: return "wrong_password";        // auth expired, 4-way handshake, auth fail
+    default: return "disconnected";
+  }
+}
+
+static void wifiLoadPrefs() {
+  prefs.begin("grokface", true);
+  prefs.getString("ssid", wfSsid, sizeof(wfSsid));
+  prefs.getString("pass", wfPass, sizeof(wfPass));
+  if (!prefs.getString("host", wfHost, sizeof(wfHost))) strcpy(wfHost, WIFI_DEFAULT_HOST);
+  if (!wfHost[0]) strcpy(wfHost, WIFI_DEFAULT_HOST);
+  prefs.getString("token", wfToken, sizeof(wfToken));
+  prefs.end();
+}
+
+static void wifiFill(JsonObject w) {
+  w["status"] = WIFI_PHASE_NAMES[wfPhase];
+  if (wfSsid[0]) w["ssid"] = wfSsid;
+  char h[40]; snprintf(h, sizeof(h), "%s.local", wfHost); w["host"] = h;
+  if (wfPhase == WF_UP) { w["ip"] = WiFi.localIP().toString(); w["rssi"] = WiFi.RSSI(); }
+  const char *rn = wifiReasonName(wfReason);
+  if (wfPhase != WF_UP && rn[0]) w["reason"] = rn;
+  w["token"] = wfToken[0] != 0;
+  w["free_heap"] = ESP.getFreeHeap();
+}
+
+static void announce(FaceState s, const char *text, uint32_t ms) {
+  // Only take over the screen if nobody sent a face since Wi-Fi started joining.
+  if (!wfAnnounce || (lastMsg && lastMsg >= wfAnnounceAt)) { wfAnnounce = false; return; }
+  setState(s, text, -1, ms);
+}
+
+static void webSetup();
+static void wifiBegin() {
+  wfReason = 0;
+  WiFi.disconnect();
+  WiFi.begin(wfSsid, wfPass[0] ? wfPass : nullptr);
+}
+
+static void wifiStart(bool show) {
+  if (!wfSsid[0]) return;
+  if (!wfEventsHooked) {
+    WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t info) { wfReason = info.wifi_sta_disconnected.reason; },
+                 ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+    wfEventsHooked = true;
+  }
+  WiFi.persistent(false);                     // we keep our own copy in NVS
+  WiFi.setHostname(wfHost);
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);                       // answer requests fast instead of saving a little power
+  WiFi.setAutoReconnect(true);
+  wifiBegin();
+  wfPhase = WF_CONNECTING; wfSince = millis();
+  if (!webStarted) { webSetup(); web.begin(); webStarted = true; }
+  wfAnnounce = show; wfAnnounceAt = millis();
+  if (show) { char t[64]; snprintf(t, sizeof(t), "Joining Wi-Fi\n%s", wfSsid); setState(ST_THINKING, t, -1, WIFI_CONNECT_TIMEOUT_MS + 5000); }
+}
+
+static void wifiStop() {
+  MDNS.end();
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  wfPhase = WF_OFF; wfReason = 0; wfAnnounce = false;
+}
+
+static void wifiEmit(const char *status) {
+  JsonDocument d; d["event"] = "wifi"; d["status"] = status;
+  if (wfPhase == WF_UP) d["ip"] = WiFi.localIP().toString();
+  const char *rn = wifiReasonName(wfReason);
+  if (wfPhase != WF_UP && rn[0]) d["reason"] = rn;
+  serializeJson(d, Serial); Serial.print('\n');
+}
+
+static void wifiLoop(uint32_t now) {
+  if (wfPhase == WF_OFF) return;
+  bool up = WiFi.status() == WL_CONNECTED;
+  if (up && wfPhase != WF_UP) {
+    wfPhase = WF_UP; wfSince = now; wfReason = 0;
+    MDNS.end();
+    if (MDNS.begin(wfHost)) {
+      MDNS.addService("http", "tcp", HTTP_PORT);
+      MDNS.addServiceTxt("http", "tcp", "board", "grokface");
+      MDNS.addServiceTxt("http", "tcp", "v", FW_VERSION);
+    }
+    char t[64]; snprintf(t, sizeof(t), "%s.local\n%s", wfHost, WiFi.localIP().toString().c_str());
+    announce(ST_DONE, t, WIFI_ANNOUNCE_MS);
+    wfAnnounce = false;
+    wifiEmit("connected");
+  } else if (!up && wfPhase == WF_UP) {
+    wfPhase = WF_CONNECTING; wfSince = now;    // dropped: the driver reconnects on its own
+    wifiEmit("connecting");
+  } else if (!up && wfPhase == WF_CONNECTING && now - wfSince > WIFI_CONNECT_TIMEOUT_MS) {
+    wfPhase = WF_FAILED; wfSince = now;
+    const char *rn = wifiReasonName(wfReason);
+    announce(ST_CONFUSED, !strcmp(rn, "wrong_password") ? "Wi-Fi password?" :
+                          !strcmp(rn, "network_not_found") ? "Can't find Wi-Fi" : "No Wi-Fi yet", 20000);
+    wfAnnounce = false;
+    wifiEmit("failed");
+  } else if (!up && wfPhase == WF_FAILED && now - wfSince > WIFI_RETRY_MS) {
+    wfSince = now;
+    wifiBegin();                               // keep trying in the background, stays "failed" until it joins
+  }
+  if (webStarted) web.handleClient();
+}
+
+// ---- USB / Wi-Fi commands
+static void replyWifi(const char *ack) {
+  JsonDocument d; d["ok"] = true; d["ack"] = ack; wifiFill(d["wifi"].to<JsonObject>()); reply(d);
+}
+
+static bool validHost(const char *h) {
+  size_t n = strlen(h);
+  if (n < 1 || n > 31 || h[0] == '-' || h[n - 1] == '-') return false;
+  for (size_t i = 0; i < n; i++) if (!(islower((unsigned char)h[i]) || isdigit((unsigned char)h[i]) || h[i] == '-')) return false;
+  return true;
+}
+
+static bool wifiCommand(const char *cmd, JsonDocument &doc) {
+  if (!strcmp(cmd, "wifi_status")) { replyWifi("wifi_status"); return true; }
+  if (!strcmp(cmd, "wifi_set") || !strcmp(cmd, "wifi_forget")) {
+    if (fromNet) { replyErr("usb_only"); return true; }   // nobody on the network can move the board to another network
+    if (!strcmp(cmd, "wifi_forget")) {
+      wifiStop();
+      prefs.begin("grokface", false); prefs.clear(); prefs.end();
+      wfSsid[0] = wfPass[0] = wfToken[0] = 0; strcpy(wfHost, WIFI_DEFAULT_HOST);
+      replyWifi("wifi_forget"); return true;
+    }
+    const char *ssid = doc["ssid"] | "";
+    const char *pass = doc["pass"] | "";
+    const char *host = doc["host"] | WIFI_DEFAULT_HOST;
+    const char *token = doc["token"] | "";
+    if (!ssid[0] || strlen(ssid) > 32) { replyErr("bad_ssid"); return true; }
+    if (strlen(pass) > 63 || (pass[0] && strlen(pass) < 8)) { replyErr("bad_password"); return true; }  // WPA2 needs 8..63
+    if (!validHost(host)) { replyErr("bad_host"); return true; }
+    if (strlen(token) > 32) { replyErr("bad_token"); return true; }
+    strcpy(wfSsid, ssid); strcpy(wfPass, pass); strcpy(wfHost, host); strcpy(wfToken, token);
+    prefs.begin("grokface", false);
+    prefs.putString("ssid", wfSsid); prefs.putString("pass", wfPass);
+    prefs.putString("host", wfHost); prefs.putString("token", wfToken);
+    prefs.end();
+    if (wfPhase != WF_OFF) wifiStop();
+    wifiStart(true);
+    replyWifi("wifi_set"); return true;
+  }
+  if (!strcmp(cmd, "wifi_scan")) {
+    if (WiFi.getMode() == WIFI_OFF) WiFi.mode(WIFI_STA);
+    int n = WiFi.scanNetworks();                         // blocks for about 2 to 4 seconds
+    JsonDocument d; d["ok"] = true; d["ack"] = "wifi_scan";
+    JsonArray a = d["networks"].to<JsonArray>();
+    for (int i = 0; i < n && a.size() < 20; i++) {
+      String s = WiFi.SSID(i);
+      if (!s.length()) continue;
+      bool dup = false;
+      for (JsonVariant v : a) if (s == (const char *)v["ssid"]) { dup = true; break; }
+      if (dup) continue;
+      JsonObject o = a.add<JsonObject>();
+      o["ssid"] = s; o["rssi"] = WiFi.RSSI(i); o["open"] = WiFi.encryptionType(i) == WIFI_AUTH_OPEN;
+    }
+    WiFi.scanDelete();
+    if (wfPhase == WF_OFF) WiFi.mode(WIFI_OFF);
+    reply(d); return true;
+  }
+  return false;
+}
+
+// ---- HTTP
+static void webSend(int code, const String &body, const char *type = "application/json") {
+  web.sendHeader("Access-Control-Allow-Origin", "*");
+  web.sendHeader("Cache-Control", "no-store");
+  web.send(code, type, body);
+}
+
+static bool tokenOk() {
+  if (!wfToken[0]) return true;
+  if (web.header("X-Grokface-Token") == wfToken) return true;
+  if (web.hasArg("token") && web.arg("token") == wfToken) return true;
+  return false;
+}
+
+static char netLine[RX_MAX];
+static void webCmd() {
+  if (!tokenOk()) { webSend(401, "{\"ok\":false,\"err\":\"bad_token\"}\n"); return; }
+  if (web.hasArg("plain")) {                     // JSON body (Content-Type: application/json)
+    const String &b = web.arg("plain");
+    if (b.length() >= RX_MAX) { webSend(400, "{\"ok\":false,\"err\":\"line_too_long\"}\n"); return; }
+    strlcpy(netLine, b.c_str(), sizeof(netLine));
+  } else {
+    // Form fields or query string, for curl -d state=done or a browser link:
+    //   /cmd?state=excited&text=Hi&motion=bounce
+    // A JSON body sent without a Content-Type arrives here as one odd field name, so accept that too.
+    JsonDocument d;
+    for (int i = 0; i < web.args(); i++) {
+      String k = web.argName(i), v = web.arg(i);
+      if (k.startsWith("{")) { strlcpy(netLine, (v.length() ? k + "=" + v : k).c_str(), sizeof(netLine)); d.clear(); goto run; }
+      if (k == "token") continue;
+      if (k == "progress" || k == "ttl" || k == "value") d[k] = v.toInt(); else d[k] = v;
+    }
+    if (d.isNull()) { webSend(400, "{\"ok\":false,\"err\":\"empty_body\"}\n"); return; }
+    serializeJson(d, netLine, sizeof(netLine));
+  }
+run:
+  {
+    String out;
+    replyCapture = &out; fromNet = true;
+    handleLine(netLine);
+    replyCapture = nullptr; fromNet = false;
+    webSend(out.indexOf("\"ok\":true") >= 0 ? 200 : 400, out);
+  }
+}
+
+static void webStatus() {
+  String out;
+  replyCapture = &out; fromNet = true;
+  JsonDocument d;
+  d["ok"] = true; d["ack"] = "status"; d["state"] = STATE_NAMES[state];
+  if (progress >= 0) d["progress"] = progress;
+  d["uptime_s"] = millis() / 1000; d["imu"] = imuOk; d["v"] = FW_VERSION;
+  if (lastEvent) { d["last_event"] = lastEvent; d["last_event_age_s"] = (millis() - lastEventAt) / 1000; }
+  wifiFill(d["wifi"].to<JsonObject>());
   reply(d);
+  replyCapture = nullptr; fromNet = false;
+  webSend(200, out);
+}
+
+static void webSetup() {
+  static const char *hdrs[] = {"X-Grokface-Token"};
+  web.collectHeaders(hdrs, 1);
+  web.on("/", HTTP_GET, [] { webSend(200, FPSTR(WEB_PAGE), "text/html"); });
+  web.on("/status", HTTP_GET, webStatus);
+  web.on("/cmd", HTTP_POST, webCmd);
+  web.on("/cmd", HTTP_GET, webCmd);
+  web.on("/cmd", HTTP_OPTIONS, [] {
+    web.sendHeader("Access-Control-Allow-Origin", "*");
+    web.sendHeader("Access-Control-Allow-Headers", "Content-Type, X-Grokface-Token");
+    web.sendHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    web.send(204);
+  });
+  web.onNotFound([] { webSend(404, "{\"ok\":false,\"err\":\"not_found\",\"try\":\"POST /cmd, GET /status\"}\n"); });
+}
+
+// Small Wi-Fi mark in the top right corner while the board has a network saved but is not on it.
+// Arcs blink while joining, a slash means it gave up for now (it keeps retrying).
+static void drawWifiMark(uint32_t now) {
+  if (wfPhase != WF_CONNECTING && wfPhase != WF_FAILED) return;
+  if (wfPhase == WF_CONNECTING && (now / 500) % 2) return;
+  const int x = LCD_W - 20, y = 24;
+  cv->fillCircle(x, y, 2, COL_DIM);
+  cv->drawCircleHelper(x, y, 7, 1 | 2, COL_DIM);
+  cv->drawCircleHelper(x, y, 12, 1 | 2, COL_DIM);
+  if (wfPhase == WF_FAILED) { cv->drawLine(x - 11, y - 12, x + 9, y + 3, COL_DIM); cv->drawLine(x - 10, y - 12, x + 10, y + 3, COL_DIM); }
 }
 
 
@@ -388,6 +680,7 @@ static void render(uint32_t now) {
   in.nLines = nLines; in.lines = lines; in.progress = progress;
   in.rxKind = rxKind; in.rxStart = rxStart;
   renderFace(in);
+  drawWifiMark(now);
   float rt = (now - rxStart) / 1000.0f;
   if ((rxKind == RX_POKE && rt >= POKE_S) || (rxKind == RX_WAKE && rt >= WAKE_S) || (rxKind == RX_DIZZY && rt >= DIZZY_S)) rxKind = RX_NONE;
 }
@@ -413,6 +706,8 @@ void setup() {
   delay(200);
   delay(300);
   Serial.printf("{\"hello\":\"grokface\",\"v\":\"%s\",\"w\":%d,\"h\":%d,\"imu\":%s,\"imu_who\":%d}\n", FW_VERSION, LCD_W, LCD_H, imuOk ? "true" : "false", (int)imuWho);
+  wifiLoadPrefs();
+  wifiStart(true);                               // does nothing until a network is saved
 }
 
 static void wakeIfResting() {
@@ -454,6 +749,7 @@ void loop() {
   static uint32_t lastFrame = 0;
   uint32_t now = millis();
   pollSerial();
+  wifiLoop(now);
   pollInputs(now);
   checkTimeouts(now);
 
