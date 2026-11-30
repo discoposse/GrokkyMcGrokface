@@ -93,14 +93,65 @@ npm install
 ./grokface error "Sync failed"
 ./grokface sleeping
 ./grokface celebrate
+./grokface oooh
+./grokface excited "Deal closed"
+./grokface smug --motion lean
+./grokface motion shake
 ./grokface brightness 120
 ./grokface demo
+./grokface tour
 ./grokface serve
 ```
 
-Options are `--progress 0..100`, `--ttl SECONDS`, `--port PATH` and `--direct`. `serve` opens an HTTP bridge on 127.0.0.1 port 8787 and owns the serial port while it runs. When `serve` is running, the other commands go through it.
+Options are `--progress 0..100`, `--ttl SECONDS`, `--motion NAME`, `--exit slideout`, `--port PATH` and `--direct`. `tour` plays the Bateman set one face at a time. `serve` opens an HTTP bridge on 127.0.0.1 port 8787 and owns the serial port while it runs. When `serve` is running, the other commands go through it.
 
-Each state holds for a while and then the face goes back to idle on its own. `done` and `celebrate` last 20 seconds, `thinking`, `working` and `error` last 5 minutes and `waiting_on_you` lasts 30 minutes. Pass `--ttl` to hold a state longer. After 20 minutes of idle the face goes to sleep. `happy` is an alias for `done`.
+### Faces
+
+Each state holds for a while and then the face goes back to idle on its own. Pass `--ttl` to hold a state longer. After 20 minutes of idle the face goes to sleep.
+
+| State | Aliases | Look | Default motion | Holds for |
+| --- | --- | --- | --- | --- |
+| `idle` | | Pill eyes, small smile, blinks, glances and breathes | none | until sleep |
+| `thinking` | | Eyes up and to the side, thought dots | none | 5 min |
+| `working` | | Narrowed eyes scanning, moving bar | none | 5 min |
+| `waiting_on_you` | `waiting` | Wide eyes, small O, pulsing edge | none | 30 min |
+| `done` | `happy` | The celebrate beat, then happy arcs | none | 20 s |
+| `celebrate` | `nice` | Smirk, pucker, smug smile | none | 20 s |
+| `error` | | X eyes, wavy mouth | shake | 5 min |
+| `sleeping` | `sleep` | Closed eyes, zzz, dim backlight | none | until woken |
+| `confused` | `huh`, `what` | One brow up, uneven eyes, slanted mouth, "?" | none | 60 s |
+| `oooh` | `ooh`, `impressed`, `bateman` | Brows climb, eyes widen, mouth rounds to an O, lean back, nod | built in | 20 s |
+| `smug` | `halfsmile` | Heavy lids, one-sided half smile, slow tilt | none | 60 s |
+| `stare` | `intense`, `glare` | Hard lids, low brows, no blinking, slow push in | none | 60 s |
+| `grin` | `card`, `business_card` | Cheeks pushed up, teeth, brows too high, tremble | bounce | 20 s |
+| `nervous` | `sweat` | Worried brows, darting eyes, wavy mouth, sweat drop | none | 60 s |
+| `blank` | `dead`, `dead_eyes` | Flat lids, dimmed eyes, no breathing, rare blink | none | 60 s |
+| `excited` | `hype`, `wow` | Big eyes with catchlights, brows up, open smile | whoosh in, slide out | 20 s |
+| `smirk` | `eyebrow`, `brow` | One brow way up, other eye narrowed, lopsided smile | none | 60 s |
+
+The expression set is modeled on Patrick Bateman's best known reaction faces in American Psycho. Every face is drawn from simple shapes in the firmware. No images from the film are used.
+
+### Motions
+
+Motions are a layer on top of any face. Send one with a state, or on its own to move the face that is showing.
+
+| Motion | What it does |
+| --- | --- |
+| `whoosh` | Slides in from off screen on the left, overshoots and settles, with speed lines and ghost trails |
+| `slide` | Gentle slide in from the left, no overshoot |
+| `shake` | Quick side to side shake that dies out |
+| `bounce` | A few hops that get smaller |
+| `lean` | Leans back and to the side, then returns |
+| `nod` | A slow nod |
+| `none` | No entry motion |
+
+`--exit slideout` makes the face slide off to the right when the next state arrives, and the next face slides in. `excited` does this by default. Idle also has small motions of its own, a blink, a sideways glance every few seconds and a slow bob.
+
+Preview GIFs and a contact sheet can be built on any Linux or Mac with g++ and Pillow, using the real drawing code.
+
+```bash
+python3 tools/sim/render_previews.py /tmp/grokface-previews
+```
 
 ### If the face does not change
 
@@ -117,11 +168,13 @@ Newline-delimited JSON at 115200 over USB CDC.
 
 ```json
 {"state":"working","text":"Drafting","progress":40,"ttl":120}
+{"state":"excited","motion":"whoosh","exit":"slideout"}
+{"motion":"shake"}
 {"cmd":"ping"}
 {"cmd":"brightness","value":180}
 ```
 
-States are `idle`, `thinking`, `working`, `waiting_on_you`, `done`, `error`, `sleeping` and `celebrate`. Replies look like `{"ok":true,"ack":"working"}`. The board also sends event lines for button and motion input. Full details are in `docs/firmware-notes.md`.
+States and aliases are in the table above. `motion` and `exit` are optional. Replies look like `{"ok":true,"ack":"working"}`. The board also sends event lines for button and motion input. Full details are in `docs/firmware-notes.md`.
 
 ## Interactions
 

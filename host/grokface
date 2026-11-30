@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // grokface host bridge. Owns the USB serial port to the ESP32-S3 face.
 //
-//   grokface <state> [text...] [--progress N] [--ttl SECONDS]
-//   grokface ping | brightness <0-255> | demo [--delay S] | raw '<json>'
+//   grokface <state> [text...] [--progress N] [--ttl SECONDS] [--motion NAME] [--exit slideout]
+//   grokface motion <name>   (play a motion on the current face)
+//   grokface ping | brightness <0-255> | demo [--delay S] | tour [--delay S] | raw '<json>'
 //   grokface serve [--http-port 8787]        (POST /status on 127.0.0.1)
 //
 // When `serve` is running, CLI calls go through it. Otherwise the CLI opens the port directly.
@@ -13,17 +14,31 @@ const VID = '303a';
 const PID = '1001';
 const HTTP_HOST = '127.0.0.1';
 const DEFAULT_HTTP_PORT = Number(process.env.GROKFACE_HTTP_PORT) || 8787;
-const STATES = ['idle', 'thinking', 'working', 'waiting_on_you', 'done', 'error', 'sleeping', 'celebrate'];
-const ALIASES = { waiting: 'waiting_on_you', sleep: 'sleeping', happy: 'done', nice: 'celebrate', react: 'celebrate' };
+const STATES = ['idle', 'thinking', 'working', 'waiting_on_you', 'done', 'error', 'sleeping', 'celebrate',
+  'confused', 'oooh', 'smug', 'stare', 'grin', 'nervous', 'blank', 'excited', 'smirk'];
+const ALIASES = {
+  waiting: 'waiting_on_you', sleep: 'sleeping', happy: 'done', nice: 'celebrate', react: 'celebrate',
+  huh: 'confused', what: 'confused', puzzled: 'confused',
+  ooh: 'oooh', impressed: 'oooh', bateman: 'oooh', sigma: 'oooh',
+  halfsmile: 'smug', intense: 'stare', glare: 'stare',
+  card: 'grin', business_card: 'grin', forced: 'grin',
+  sweat: 'nervous', sweating: 'nervous', dead: 'blank', dead_eyes: 'blank', empty: 'blank',
+  hype: 'excited', wow: 'excited', eyebrow: 'smirk', brow: 'smirk',
+};
+const MOTIONS = ['auto', 'none', 'whoosh', 'slide', 'shake', 'bounce', 'lean', 'nod'];
+const EXITS = ['auto', 'none', 'slideout'];
 
 function usage(code = 0) {
   console.log(`usage:
-  grokface <state> [text...] [--progress N] [--ttl SECONDS] [--port PATH] [--direct]
-      states: ${STATES.join(', ')}
+  grokface <state> [text...] [--progress N] [--ttl SECONDS] [--motion NAME] [--exit slideout] [--port PATH] [--direct]
+      states:  ${STATES.join(', ')}
+      motions: ${MOTIONS.join(', ')}
+  grokface motion <name>
   grokface ping
   grokface brightness <0-255>
   grokface raw '<json line>'
   grokface demo [--delay SECONDS]
+  grokface tour [--delay SECONDS]     (the Bateman set)
   grokface serve [--http-port ${DEFAULT_HTTP_PORT}] [--port PATH]
   grokface list`);
   process.exit(code);
@@ -127,6 +142,10 @@ function buildMessage(opts) {
   if (cmd === 'ping') return { cmd: 'ping' };
   if (cmd === 'brightness') return { cmd: 'brightness', value: Number(rest[0]) };
   if (cmd === 'raw') return JSON.parse(rest.join(' '));
+  if (cmd === 'motion') {
+    if (!MOTIONS.includes(rest[0])) { console.error(`unknown motion "${rest[0] || ''}"`); usage(1); }
+    return { motion: rest[0] };
+  }
   if (cmd === 'react' && rest[0] === 'nice') rest.shift();
   const state = ALIASES[cmd] || cmd;
   if (!STATES.includes(state)) { console.error(`unknown state "${cmd}"`); usage(1); }
@@ -134,6 +153,14 @@ function buildMessage(opts) {
   if (rest.length) msg.text = rest.join(' ');
   if (opts.progress !== undefined) msg.progress = Number(opts.progress);
   if (opts.ttl !== undefined) msg.ttl = Number(opts.ttl);
+  if (opts.motion !== undefined) {
+    if (!MOTIONS.includes(opts.motion)) { console.error(`unknown motion "${opts.motion}"`); usage(1); }
+    msg.motion = opts.motion;
+  }
+  if (opts.exit !== undefined) {
+    if (!EXITS.includes(opts.exit)) { console.error(`unknown exit "${opts.exit}"`); usage(1); }
+    msg.exit = opts.exit;
+  }
   return msg;
 }
 
@@ -193,9 +220,14 @@ async function serve(opts) {
   process.on('SIGINT', shutdown); process.on('SIGTERM', shutdown);
 }
 
-async function demo(opts) {
+const TOUR = [
+  { state: 'oooh' }, { state: 'smug' }, { state: 'stare' }, { state: 'grin' }, { state: 'nervous' },
+  { state: 'blank' }, { state: 'excited' }, { state: 'smirk' }, { state: 'confused' }, { state: 'idle' },
+];
+
+async function demo(opts, steps) {
   const delay = (Number(opts.delay) || 3) * 1000;
-  const steps = [
+  steps = steps || [
     { state: 'idle' },
     { state: 'thinking', text: 'Reading the brief' },
     { state: 'working', text: 'Drafting the brief', progress: 40 },
@@ -224,6 +256,7 @@ async function demo(opts) {
   try {
     if (cmd === 'serve') return await serve(opts);
     if (cmd === 'demo') return await demo(opts);
+    if (cmd === 'tour') return await demo({ delay: 4, ...opts }, TOUR);
     if (cmd === 'list') {
       const { SerialPort } = serialLib();
       for (const p of await SerialPort.list()) console.log(p.path, p.vendorId || '', p.productId || '', p.manufacturer || '');
