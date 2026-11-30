@@ -58,6 +58,7 @@ function usage(code = 0) {
   grokface wifi status [--json]                         is it on Wi-Fi, and at what address
   grokface wifi scan                                    list the 2.4 GHz networks the board can see
   grokface wifi forget                                  erase the saved network (over USB)
+  grokface check                                        send a few faces and confirm each one stays on screen
   --force closes a PlatformIO monitor that is holding the port without asking
 
 Over Wi-Fi (after wifi setup), add --host to any face command, or set it once:
@@ -536,6 +537,34 @@ async function usbBoard(opts) {
   return ack;
 }
 
+// Sends a few faces with text and reads back what the board shows a moment later.
+// Catches a face that is accepted but then drops back to idle, or text that never lands.
+async function check(opts) {
+  const target = netTarget(opts);
+  const where = target ? `over Wi-Fi at ${target.label}` : 'over USB';
+  const read = async () => (target ? boardStatus(target, opts) : sendOnce({ cmd: 'ping' }, opts));
+  const steps = [
+    { state: 'excited', text: 'Check one' },
+    { state: 'confused', text: 'Check two' },
+    { state: 'working', text: 'Check three', progress: 60 },
+  ];
+  console.log(`Checking the face ${where}.`);
+  let bad = 0;
+  for (const m of steps) {
+    const ack = await sendOnce(m, opts);
+    await sleep(1500);
+    const st = await read();
+    const ok = ack.ok && st.state === m.state && (st.text === undefined || st.text === m.text);
+    if (!ok) bad++;
+    const shown = `${st.state}${st.text !== undefined ? ` "${st.text}"` : ''}`;
+    console.log(`${ok ? 'ok  ' : 'FAIL'}  sent ${m.state} "${m.text}", board shows ${shown}`);
+    if (st.text === undefined && ack.ok) console.log('      (this firmware does not report text, so only the face was checked)');
+  }
+  await sendOnce({ state: 'idle' }, opts);
+  if (bad) { console.log(`\n${bad} of ${steps.length} faces did not stay on screen. Run ./grokface flash to get the latest firmware.`); process.exit(1); }
+  console.log('\nAll faces stayed on screen.');
+}
+
 async function wifi(opts) {
   const sub = opts._[1] || 'status';
   if (sub === 'setup') return wifiSetup(opts);
@@ -711,6 +740,7 @@ async function demo(opts, steps) {
     if (cmd === 'demo') return await demo(opts);
     if (cmd === 'tour') return await demo({ delay: 4, ...opts }, TOUR);
     if (cmd === 'wifi') return await wifi(opts);
+    if (cmd === 'check') return await check(opts);
     if (cmd === 'list') {
       const { SerialPort } = serialLib();
       for (const p of await SerialPort.list()) console.log(p.path, p.vendorId || '', p.productId || '', p.manufacturer || '');

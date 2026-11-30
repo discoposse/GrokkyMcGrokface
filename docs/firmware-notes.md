@@ -225,7 +225,7 @@ and writes a GIF per state, a few sequences (`tour_bateman.gif`,
 `seq_excited_whoosh_slideout.gif`, `seq_compact_text.gif`), filmstrips and `contact_sheet.png`.
 Needs g++, git and Pillow.
 
-## Wi-Fi (firmware 0.3.0)
+## Wi-Fi (firmware 0.3.0, fixed in 0.3.1)
 
 Wi-Fi is off until a network is saved, so a board that never runs `wifi setup` behaves like 0.2.0 on USB.
 
@@ -238,3 +238,7 @@ Wi-Fi is off until a network is saved, so a board that never runs `wifi setup` b
 - `wifi_set` and `wifi_forget` are refused over HTTP (`usb_only`).
 - Events (`tap`, `shake`, `boot_short`, `wifi`) still only go to USB.
 - Modem sleep is off so requests answer quickly. The board draws a bit more power on Wi-Fi.
+
+### 0.3.1 timer fix
+
+0.3.0 read `millis()` once at the top of `loop()` and then handled USB and HTTP commands. A command that set a face after that read made `stateSince` newer than `now`, so `now - stateSince` wrapped to about 49 days and `checkTimeouts()` sent the face straight back to idle with its text cleared. HTTP requests take a few ms, so it hit nearly every face sent over Wi-Fi. USB was hit only when a millisecond ticked during parsing. Motions survived because they do not go through the hold timer. Fixed by reading the clock again after the command handlers and by `elapsedOver()` in `include/timing.h`, which treats a negative elapsed time as zero. `ping` and `GET /status` now report the on-screen `text`, and `./grokface check` confirms faces stay put.
