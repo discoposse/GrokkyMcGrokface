@@ -1,6 +1,6 @@
 # GrokkyMcGrokFace
 
-A Grok Bot status face that lives on an ESP32 watch screen inside a tiny 3D-printed Macintosh. A host program sends status over USB serial and the face reacts. It looks busy while work runs, worried when something needs you, and pleased when a task finishes. You can poke it, tap it and shake it too.
+A Grok Bot status face that lives on an ESP32 watch screen inside a tiny 3D-printed Macintosh. A host program sends status over USB serial or Wi-Fi and the face reacts. It looks busy while work runs, worried when something needs you, and pleased when a task finishes. You can poke it, tap it and shake it too.
 
 The board is a Waveshare ESP32-S3-LCD-1.69 (V2, no touch) with a 240x280 screen, run in landscape at 280x240. The case is a remix of whosdadog's Working Macintosh Mini.
 
@@ -69,7 +69,7 @@ One line should end in `303a 1001 Espressif`. That is the board.
 ./grokface flash
 ```
 
-This builds the firmware, closes a serial monitor if one is holding the board, copies the firmware over, waits for the board to restart and checks that it answers. The first run downloads build tools and takes a few minutes. When it works you see a line like `All set. GrokkyMcGrokFace is running firmware 0.2.0`. Run it again after you update the code with `git pull`.
+This builds the firmware, closes a serial monitor if one is holding the board, copies the firmware over, waits for the board to restart and checks that it answers. The first run downloads build tools and takes a few minutes. When it works you see a line like `All set. GrokkyMcGrokFace is running firmware 0.3.0`. Run it again after you update the code with `git pull`.
 
 To check that everything builds without touching the board, run `./grokface flash --dry-run`.
 
@@ -82,6 +82,71 @@ To check that everything builds without touching the board, run `./grokface flas
 ```
 
 The full list of faces and motions is under Host CLI below.
+
+### 6. Use it over Wi-Fi (optional)
+
+The board has Wi-Fi built in, so once it knows your network you can change the face from any computer or bot in the house, with no cable to the Mac. It still needs power from a USB-C cable or charger. USB control keeps working the same as before.
+
+Wi-Fi needs firmware 0.3.0 or newer, so run `./grokface flash` first if you have not since updating the code. Then, with the board still plugged into the Mac, run this.
+
+```bash
+./grokface wifi setup
+```
+
+It lists the networks the board can see. Type the number of yours, then the Wi-Fi password. The password does not show on screen while you type. It is saved on the board itself and never in this code or on GitHub. The board shows `Joining Wi-Fi`, and then a happy face with its address, such as `grokface.local` and `10.0.0.42`, for a few seconds. The setup command checks that your Mac can reach the board and prints the exact command to try next. For example
+
+```bash
+./grokface --host grokface.local excited "Hello over Wi-Fi"
+```
+
+To skip typing `--host` every time, set it once for the Terminal window. Add the same line to `~/.zshrc` to keep it for good.
+
+```bash
+export GROKFACE_HOST=grokface.local
+./grokface oooh
+./grokface --usb done      # send over the cable anyway
+```
+
+You can also open http://grokface.local in Safari or any browser on the same Wi-Fi. The page has a button for every face and motion.
+
+Other Wi-Fi commands, run from the `host` folder.
+
+```bash
+./grokface wifi status     # is it on Wi-Fi, and at what address (add --host to ask over Wi-Fi)
+./grokface wifi scan       # the networks the board can see
+./grokface wifi forget     # erase the saved network and turn Wi-Fi off (over USB)
+```
+
+Running `wifi setup` again replaces the saved network. Flashing new firmware keeps it.
+
+#### More than one face, or a token
+
+Give each board its own name with `./grokface wifi setup --name office`, and it answers at `office.local`. To stop other people on your network from changing the face, add a token, which is a short password you make up.
+
+```bash
+./grokface wifi setup --token mysecret
+./grokface --host grokface.local --token mysecret done
+```
+
+Or set `export GROKFACE_TOKEN=mysecret`. Only commands that change the face need it. Changing the Wi-Fi network always needs the USB cable, so nobody can do it over the network.
+
+#### For bots and scripts
+
+Anything that can make a web request can drive the face. Send the same JSON the USB cable uses to `/cmd`.
+
+```bash
+curl -X POST http://grokface.local/cmd \
+  -H 'Content-Type: application/json' \
+  -d '{"state":"working","text":"Drafting the brief","progress":40}'
+```
+
+Add `-H 'X-Grokface-Token: mysecret'` if you set a token. The reply is the same line USB prints, such as `{"ok":true,"ack":"working","progress":40}`. `GET /status` returns the current face, the Wi-Fi details and the last button or tap event. A plain link works too, for example `http://grokface.local/cmd?state=excited&text=Hi`.
+
+#### Finding the board
+
+- The name is `grokface.local` unless you picked another with `--name`. Macs and iPhones find `.local` names on their own. Windows 10 and newer usually do. Linux needs Avahi, which most desktop versions include.
+- The number address shows on the screen for 15 seconds after the board joins. With the cable plugged in, `./grokface wifi status` prints it at any time. Your router's list of connected devices shows it too, under the name `grokface`.
+- If the name stops working, use the number address. To keep it from changing, reserve it for `grokface` in your router settings (often called a DHCP reservation).
 
 ### Watching what the board says
 
@@ -103,6 +168,17 @@ This shows every line the board sends, such as replies and button presses. Press
 - `timeout waiting for ack from device` means the board is not running the face firmware. Run `./grokface flash`.
 - If `./grokface ping` shows the new state but the screen looks the same, run `./grokface brightness 255`, then unplug and replug the board.
 - Still stuck? Run `GROKFACE_DEBUG=1 ./grokface ping` and send the output to whoever helps you.
+
+### Wi-Fi problems
+
+- The board only joins 2.4 GHz Wi-Fi. It cannot see 5 GHz networks. If `wifi setup` does not list your network, your router may broadcast only 5 GHz under that name, or use one name for both bands with a setting that hides 2.4 GHz. Turn on 2.4 GHz in the router app, or pick a 2.4 GHz network from the list. Networks that need a sign-in web page, like hotels and cafes, do not work.
+- A confused face that says `Wi-Fi password?` means the password was wrong. Run `./grokface wifi setup` again. Capital letters count.
+- `Can't find Wi-Fi` means the board does not see the network. Move it closer to the router or check the 2.4 GHz point above.
+- A small Wi-Fi mark in the top right corner means the board has a network saved but is not on it right now. It blinks while joining and has a slash through it after a failed try. It tries again every 30 seconds on its own.
+- `Could not find grokface.local` means your computer cannot look up the name. Use the number address from the screen or from `./grokface wifi status`. On a Mac, check that the Mac is on the same Wi-Fi network as the board, not a guest network and not only on a VPN. A VPN can block local names. Turn it off and try again.
+- `did not answer` means the board is on the network but your computer cannot reach it. Many routers keep devices apart on guest networks, and some mesh systems do it on the main network too. Look for a setting called client isolation, AP isolation or device isolation and turn it off, or move the board and the computer to the same non-guest network.
+- `wants a token` means the board was set up with a token. Add `--token` or set `GROKFACE_TOKEN`. To drop the token, run `./grokface wifi setup` again without `--token`.
+- To start over, run `./grokface wifi forget` with the cable plugged in, then `./grokface wifi setup`.
 
 ## Gallery
 
@@ -205,9 +281,12 @@ Run these from the `host` folder after the getting started steps.
 ./grokface flash
 ./grokface monitor
 ./grokface serve
+./grokface wifi setup
+./grokface wifi status
+./grokface --host grokface.local excited
 ```
 
-Options are `--progress 0..100`, `--ttl SECONDS`, `--motion NAME`, `--exit slideout`, `--port PATH`, `--direct` and `--force`. `--force` closes a PlatformIO monitor that holds the port without asking. `flash --dry-run` builds without uploading. `tour` plays the Bateman set one face at a time. `serve` opens an HTTP bridge on 127.0.0.1 port 8787 and owns the serial port while it runs. When `serve` is running, the other commands go through it.
+Options are `--progress 0..100`, `--ttl SECONDS`, `--motion NAME`, `--exit slideout`, `--port PATH`, `--direct` and `--force`. `--force` closes a PlatformIO monitor that holds the port without asking. `flash --dry-run` builds without uploading. `tour` plays the Bateman set one face at a time. `serve` opens an HTTP bridge on 127.0.0.1 port 8787 and owns the serial port while it runs. When `serve` is running, the other commands go through it. `--host NAME` or `GROKFACE_HOST` sends any face command straight to the board over Wi-Fi, `--token` or `GROKFACE_TOKEN` adds the token if you set one, and `--usb` uses the cable even when `GROKFACE_HOST` is set. `host/test/run.sh` runs the CLI against a pretend board, so you can check changes to it without hardware.
 
 ### Faces
 
@@ -257,9 +336,9 @@ Preview GIFs and a contact sheet can be built on any Linux or Mac with g++ and P
 python3 tools/sim/render_previews.py /tmp/grokface-previews
 ```
 
-## Serial protocol
+## Serial and Wi-Fi protocol
 
-Newline-delimited JSON at 115200 over USB CDC.
+Newline-delimited JSON at 115200 over USB CDC. Over Wi-Fi, POST one of the same JSON objects to `http://grokface.local/cmd`.
 
 ```json
 {"state":"working","text":"Drafting","progress":40,"ttl":120}
@@ -267,9 +346,13 @@ Newline-delimited JSON at 115200 over USB CDC.
 {"motion":"shake"}
 {"cmd":"ping"}
 {"cmd":"brightness","value":180}
+{"cmd":"wifi_status"}
+{"cmd":"wifi_scan"}
+{"cmd":"wifi_set","ssid":"Home","pass":"...","host":"grokface","token":""}
+{"cmd":"wifi_forget"}
 ```
 
-States and aliases are in the table above. `motion` and `exit` are optional. Replies look like `{"ok":true,"ack":"working"}`. The board also sends event lines for button and motion input. Full details are in `docs/firmware-notes.md`.
+States and aliases are in the table above. `motion` and `exit` are optional. Replies look like `{"ok":true,"ack":"working"}`. The board also sends event lines for button and motion input, and for Wi-Fi joining or dropping, over USB only. Over Wi-Fi, `GET /status` shows the last event. `wifi_set` and `wifi_forget` only work over USB. Full details are in `docs/firmware-notes.md`.
 
 ## Interactions
 

@@ -224,3 +224,17 @@ This builds `tools/sim/sim.cpp` against Adafruit GFX with g++, runs the real `fa
 and writes a GIF per state, a few sequences (`tour_bateman.gif`,
 `seq_excited_whoosh_slideout.gif`, `seq_compact_text.gif`), filmstrips and `contact_sheet.png`.
 Needs g++, git and Pillow.
+
+## Wi-Fi (firmware 0.3.0)
+
+Wi-Fi is off until a network is saved, so a board that never runs `wifi setup` behaves like 0.2.0 on USB.
+
+- `./grokface wifi setup` sends `{"cmd":"wifi_set","ssid","pass","host","token"}` over USB. The board stores them with Preferences (NVS namespace `grokface`), which survives reflashing. `wifi_forget` clears it.
+- On boot with a saved network the board shows `thinking` with "Joining Wi-Fi", then `done` with `<host>.local` and the IP for 15 s, or `confused` with the reason after 20 s. It retries every 30 s. These screens are skipped if a host already sent a face.
+- A dim Wi-Fi mark sits in the top right corner while a saved network is not joined (blinking while joining, slashed after a failure).
+- mDNS name `<host>.local` (default `grokface`), service `_http._tcp` port 80.
+- HTTP on port 80. `POST /cmd` takes one JSON object and replies with the same JSON USB would print (HTTP 200 when `ok`, 400 otherwise, 401 on a bad token). Form fields and query strings work too (`/cmd?state=done&text=Hi`). `GET /status` is ping plus `wifi` and `last_event`. `GET /` is a page with a button per face. CORS is open.
+- Token, if set, goes in `X-Grokface-Token` or `?token=`. `GET /status` and `GET /` do not need it.
+- `wifi_set` and `wifi_forget` are refused over HTTP (`usb_only`).
+- Events (`tap`, `shake`, `boot_short`, `wifi`) still only go to USB.
+- Modem sleep is off so requests answer quickly. The board draws a bit more power on Wi-Fi.
