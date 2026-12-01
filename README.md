@@ -1,8 +1,17 @@
-# Grokky McGrokface
+<p align="center">
+  <img src="docs/welcome.gif" width="560" alt="Grokky McGrokface whooshes in, raises its eyebrows and says HI! I'm Grokky McGrokface">
+</p>
 
-Frank Zappa was wisely quoted saying "The computer can't tell you the emotional story. It can give you the exact mathematical design, but what's missing is the eyebrows". To solve for this, I've created Grokky McGrokface. 
+<h1 align="center">Grokky McGrokface</h1>
 
-This project can be used to build a Grok Bot status face that lives on an ESP32 watch screen inside a tiny 3D-printed Macintosh. A host program sends status over USB serial or Wi-Fi and the face reacts. It looks busy while work runs, worried when something needs you, and pleased when a task finishes. You can poke it, tap it and shake it too.
+<p align="center">A Grok Bot status face with eyebrows, living in a tiny 3D-printed Macintosh.<br>
+It looks busy while work runs, worried when something needs you, and pleased when a task finishes.</p>
+
+## About
+
+Frank Zappa was wisely quoted saying "The computer can't tell you the emotional story. It can give you the exact mathematical design, but what's missing is the eyebrows". To solve for this, I've created Grokky McGrokface.
+
+This project can be used to build a Grok Bot status face that lives on an ESP32 watch screen inside a tiny 3D-printed Macintosh. A host program sends status over USB serial or Wi-Fi and the face reacts. You can poke it, tap it and shake it too.
 
 The board is a Waveshare ESP32-S3-LCD-1.69 (V2, no touch) with a 240x280 screen, run in landscape at 280x240. The case is a remix of whosdadog's Working Macintosh Mini.
 
@@ -13,6 +22,7 @@ The board is a Waveshare ESP32-S3-LCD-1.69 (V2, no touch) with a 240x280 screen,
 - `case/` print files (`stl/`), renders (`previews/`) and build scripts (`scripts/`)
 - `docs/` firmware notes, the fit check results and the gallery GIFs in `docs/faces/`
 - `tools/sim/` desktop preview of the face drawing code
+- `tools/welcome/` the script that draws `docs/welcome.gif` at the top of this page
 
 ## Hardware
 
