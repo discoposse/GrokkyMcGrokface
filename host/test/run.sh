@@ -49,4 +49,26 @@ python3 test/mock_board.py --http-port $PORT --revert-bug > /tmp/grokface-mock.o
 MOCK=$!
 for i in $(seq 50); do curl -s -m1 http://127.0.0.1:$PORT/status >/dev/null && break; sleep 0.1; done
 check "check catches revert bug"    1 "FAIL  sent excited"      -- ./grokface check --host 127.0.0.1:$PORT
+kill $MOCK 2>/dev/null; wait $MOCK 2>/dev/null
+# Buzz commands need firmware 0.3.2. Older firmware gets a clear "flash it" message.
+python3 test/mock_board.py --http-port $PORT --version 0.3.1 > /tmp/grokface-mock.out 2>&1 &
+MOCK=$!
+for i in $(seq 50); do curl -s -m1 http://127.0.0.1:$PORT/status >/dev/null && break; sleep 0.1; done
+check "buzz on old firmware"        1 "0.3.2 or newer"          -- ./grokface buzz --host 127.0.0.1:$PORT
+kill $MOCK 2>/dev/null; wait $MOCK 2>/dev/null
+python3 test/mock_board.py --http-port $PORT --version 0.3.2 > /tmp/grokface-mock.out 2>&1 &
+MOCK=$!
+for i in $(seq 50); do curl -s -m1 http://127.0.0.1:$PORT/status >/dev/null && break; sleep 0.1; done
+H=(--host 127.0.0.1:$PORT)
+check "buzz default"                0 '"pattern":"tap"'         -- ./grokface buzz "${H[@]}"
+check "buzz alias"                  0 '"pattern":"double"'      -- ./grokface buzz needs_you "${H[@]}"
+check "buzz unknown"                1 "unknown buzz"            -- ./grokface buzz kazoo "${H[@]}"
+check "buzz volume"                 0 "Volume 30 of 100"        -- ./grokface buzz volume 30 "${H[@]}"
+check "buzz haptic"                 0 "not fitted"              -- ./grokface buzz haptic on "${H[@]}"
+check "buzz tone"                   0 '"hz":1800'               -- ./grokface buzz tone --hz 1800 --ms 90 "${H[@]}"
+check "face with buzz"              0 '"ack":"done"'            -- ./grokface done "shipped" --buzz chirp "${H[@]}"
+check "buzz test"                   0 "done with a chirp"           -- ./grokface buzz test --delay 0.05 "${H[@]}"
+check "board heard them"            0 '"buzzes": \["tap", "double", "tone", "chirp", "tap", "chirp", "double", "alert", "long", "hello", "double", "chirp"\]' -- curl -s http://127.0.0.1:$PORT/mock/log
+kill $MOCK 2>/dev/null; wait $MOCK 2>/dev/null
+check "relay and MCP tests"         0 "OK"                      -- python3 relay/test_relay.py
 exit $fail

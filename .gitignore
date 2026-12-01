@@ -7,3 +7,9 @@ backup/
 tools/sim/.gfx/
 tools/sim/.gfxsim
 tools/sim/out/
+
+# Relay settings and tokens stay on the host
+host/relay/relay.json
+*.env
+!*.env.example
+__pycache__/

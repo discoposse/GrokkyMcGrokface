@@ -17,7 +17,12 @@ args = ap.parse_args()
 
 lock = threading.Lock()
 board = {"state": "idle", "text": None, "wifi": {"status": "off", "host": "grokface.local", "token": bool(args.token)},
-         "ssid": "", "token": args.token, "joined_at": None, "log": []}
+         "ssid": "", "token": args.token, "joined_at": None, "log": [],
+         "buzz": {"volume": 60, "haptic": True, "haptic_hw": False, "ready": True}, "buzzes": [], "event": None}
+BOOT = time.time()
+BUZZES = {"tap": 70, "chirp": 220, "double": 360, "alert": 460, "long": 450, "hello": 270}
+BUZZ_ALIASES = {"done": "chirp", "needs_you": "double", "waiting": "double", "waiting_on_you": "double", "error": "alert"}
+NEW_BUZZ = tuple(int(x) for x in args.version.split(".")) >= (0, 3, 2)
 STATES = {"idle", "thinking", "working", "waiting_on_you", "done", "error", "sleeping", "celebrate", "confused",
           "oooh", "smug", "stare", "grin", "nervous", "blank", "excited", "smirk"}
 
@@ -30,8 +35,11 @@ def wifi():
     return w
 
 def status(ack):
-    d = {"ok": True, "ack": ack, "state": board["state"], "v": args.version, "wifi": wifi()}
+    d = {"ok": True, "ack": ack, "state": board["state"], "v": args.version, "wifi": wifi(), "uptime_s": int(time.time() - BOOT)}
     if board["text"]: d["text"] = board["text"]
+    if NEW_BUZZ: d["buzz"] = dict(board["buzz"])
+    if board["event"]:
+        d["last_event"] = board["event"][0]; d["last_event_age_s"] = int(time.time() - board["event"][1])
     return d
 
 def handle(msg, from_net):
@@ -52,10 +60,29 @@ def handle(msg, from_net):
             else:
                 board["joined_at"] = time.time() + 2
             return {"ok": True, "ack": "wifi_set", "wifi": wifi()}
+        if NEW_BUZZ and cmd == "buzz":
+            p = msg.get("pattern")
+            if p == "stop": return {"ok": True, "ack": "buzz", "pattern": "stop"}
+            if p is not None:
+                p = BUZZ_ALIASES.get(p, p)
+                if p not in BUZZES: return {"ok": False, "err": "unknown_buzz"}
+                board["buzzes"].append(p)
+                return {"ok": True, "ack": "buzz", "pattern": p, "ms": BUZZES[p], "buzz": dict(board["buzz"])}
+            board["buzzes"].append("tone")
+            return {"ok": True, "ack": "buzz", "hz": msg.get("hz", 2700), "ms": msg.get("ms", 120), "buzz": dict(board["buzz"])}
+        if NEW_BUZZ and cmd == "buzz_config":
+            if "volume" in msg: board["buzz"]["volume"] = max(0, min(100, int(msg["volume"])))
+            if "haptic" in msg: board["buzz"]["haptic"] = bool(msg["haptic"])
+            return {"ok": True, "ack": "buzz_config", "buzz": dict(board["buzz"])}
         if cmd: return {"ok": False, "err": "unknown_cmd"}
+        bz = msg.get("buzz")
+        if bz is not None and NEW_BUZZ:
+            bz = BUZZ_ALIASES.get(bz, bz)
+            if bz != "none" and bz not in BUZZES: return {"ok": False, "err": "unknown_buzz"}
         st = msg.get("state")
         if st is None and "motion" in msg: return {"ok": True, "ack": "motion", "motion": msg["motion"]}
         if st not in STATES: return {"ok": False, "err": "unknown_state"}
+        if bz and bz != "none" and NEW_BUZZ: board["buzzes"].append(bz)
         if args.revert_bug and from_net:
             board["state"], board["text"] = "idle", None     # accepted, then the stale-clock timeout fires
         else:
@@ -99,8 +126,13 @@ class H(BaseHTTPRequestHandler):
         if p == "/status":
             with lock: d = status("status")
             return self.send(200, d)
+        if p == "/mock/log":                      # test hook: what the board was asked to show and play
+            with lock: return self.send(200, {"faces": [m for _, m in board["log"] if "state" in m], "buzzes": list(board["buzzes"])})
         self.send(404, {"ok": False, "err": "not_found"})
     def do_POST(self):
+        if urlparse(self.path).path == "/mock/tap":   # test hook: someone tapped the case
+            with lock: board["event"] = ("tap", time.time())
+            return self.send(200, {"ok": True})
         if urlparse(self.path).path != "/cmd": return self.send(404, {"ok": False, "err": "not_found"})
         if not self.tok(): return self.send(401, {"ok": False, "err": "bad_token"})
         n = int(self.headers.get("content-length", 0)); body = self.rfile.read(n)

@@ -242,3 +242,34 @@ Wi-Fi is off until a network is saved, so a board that never runs `wifi setup` b
 ### 0.3.1 timer fix
 
 0.3.0 read `millis()` once at the top of `loop()` and then handled USB and HTTP commands. A command that set a face after that read made `stateSince` newer than `now`, so `now - stateSince` wrapped to about 49 days and `checkTimeouts()` sent the face straight back to idle with its text cleared. HTTP requests take a few ms, so it hit nearly every face sent over Wi-Fi. USB was hit only when a millisecond ticked during parsing. Motions survived because they do not go through the hold timer. Fixed by reading the clock again after the command handlers and by `elapsedOver()` in `include/timing.h`, which treats a negative elapsed time as zero. `ping` and `GET /status` now report the on-screen `text`, and `./grokface check` confirms faces stay put.
+
+### 0.3.2 buzzer and vibration motor
+
+The board has a passive buzzer (B1) on GPIO42, switched by an 8050 NPN transistor (Q6) through a 1K resistor, with a 4.7K pull-down and a flyback diode. It needs a square wave, so the firmware drives it with LEDC on its own channel and timer, away from the backlight. The pin always ends low, because a buzzer left on draws current all the time and heats the regulator.
+
+Patterns play in a small FreeRTOS task, so step timing does not wait on frame drawing. A newer buzz replaces one that is playing. Taps on the case are ignored while a buzz plays and for 250 ms after, so the buzz does not register as a tap.
+
+| Message | Meaning |
+|---|---|
+| `{"cmd":"buzz","pattern":"double"}` | play a pattern. `tap`, `chirp`, `double`, `alert`, `long`, `hello`. Aliases `done`, `needs_you`, `waiting_on_you`, `error` |
+| `{"cmd":"buzz","hz":2700,"ms":150}` | one tone, 200 to 8000 Hz, 10 to 2000 ms |
+| `{"cmd":"buzz","pattern":"stop"}` | stop |
+| `{"cmd":"buzz_config","volume":40,"haptic":true}` | volume 0 to 100 (0 mutes) and motor on or off, saved in NVS namespace `gfbuzz`. `wifi_forget` does not clear it |
+| `{"state":"done","text":"...","buzz":"chirp"}` | a face and a buzz in one message. Also works next to a motion |
+
+`ping` and `GET /status` report `"buzz":{"volume":60,"haptic":true,"haptic_hw":false,"ready":true}`. An unknown pattern replies `unknown_buzz`. Firmware older than 0.3.2 replies `unknown_cmd`.
+
+Volume sets the duty of the square wave, from silent up to 50 percent, where a passive buzzer is loudest. The buzzer is loudest near 2.7 kHz.
+
+#### Adding a vibration motor
+
+The board has no motor, so the buzzer is the only physical feedback until one is added. The firmware is ready for one on any free GPIO. Set `PIN_HAPTIC` in `include/board_pins.h`, or build with `-D PIN_HAPTIC=18`. The motor then runs during every tone step of a pattern, at `HAPTIC_DUTY` with 20 kHz PWM so it does not whine.
+
+Free pins are on the 12-pin P2 header. Pin 1 GPIO18, pin 2 GPIO17, pin 3 GPIO16, pin 4 GPIO3, pin 5 GPIO2, pins 6 and 7 the shared I2C bus, pins 8 and 9 the UART, pin 10 3V3, pin 11 GND, pin 12 VBUS. Check pin 1 against the Waveshare pinout for your board revision before wiring.
+
+A GPIO cannot power a motor. Use one of these.
+
+- Easiest. A vibration motor module with its own driver, such as the DFRobot Gravity Vibration Module (DFR0440). VCC to P2 pin 10 (3V3), GND to pin 11, signal to pin 1 (GPIO18).
+- Smallest. A 10 mm 3 V coin motor (for example Adafruit 1201), an AO3400 logic-level N-channel MOSFET, a 1N5819 or 1N4148 diode, a 100 ohm gate resistor and a 100K pull-down. Motor red to 3V3, motor black to the MOSFET drain, source to GND, gate to GPIO18 through 100 ohm with 100K from gate to GND, and the diode across the motor with its stripe on the 3V3 side.
+
+A coin motor draws about 60 to 90 mA. The 3V3 rail handles that, but use VBUS (5 V) with a 3 V rated driver module if the board browns out. Stick the motor to the inside of the case floor or side wall with foam tape. The case has no mount for it yet, so check the fit before printing changes.

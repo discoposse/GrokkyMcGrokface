@@ -1,0 +1,21 @@
+# systemd user service for the Grokky relay. Install as the user that runs Deskboard, no sudo needed.
+#   mkdir -p ~/.config/systemd/user ~/.config/grokface
+#   cp host/relay/grokky-relay.service ~/.config/systemd/user/
+#   cp host/relay/relay.env.example ~/.config/grokface/relay.env && chmod 600 ~/.config/grokface/relay.env
+#   systemctl --user daemon-reload && systemctl --user enable --now grokky-relay
+#   loginctl enable-linger "$USER"     (keeps it running with nobody logged in)
+# Edit the ExecStart path if the repo lives somewhere else.
+[Unit]
+Description=Grokky relay (Grok Bot activity to Grokky McGrokface)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=%h/.config/grokface/relay.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 %h/GrokkyMcGrokface/host/relay/grokky_relay.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
