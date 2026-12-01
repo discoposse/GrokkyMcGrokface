@@ -1,0 +1,26 @@
+{
+  "deskboard_url": "http://127.0.0.1:8730",
+  "tile": "botstatus",
+  "poll_seconds": 15,
+  "board_host": "grokface.local",
+  "timezone": "America/New_York",
+  "quiet_hours": "22:00-08:00",
+  "faces_in_quiet_hours": true,
+  "min_buzz_gap_seconds": 60,
+  "max_buzzes_per_hour": 10,
+  "show_quiet": false,
+  "remind_minutes": 0,
+  "max_reminders": 3,
+  "ignore_sources": [],
+  "silent_sources": [],
+  "rules": [
+    {"match": "roundup posted", "class": "done", "source": "Hyperion"}
+  ],
+  "mcp": {
+    "enabled": false,
+    "bind": "127.0.0.1",
+    "port": 8788,
+    "post_status_via_deskboard": true,
+    "allow_unthrottled_buzz": false
+  }
+}

@@ -8,7 +8,13 @@
 #define PIN_LCD_RST  8
 #define PIN_LCD_BL   15
 #define PIN_SYS_EN   41   // board power latch, held high
-#define PIN_BUZZER   42   // held low (silent)
+#define PIN_BUZZER   42   // onboard passive buzzer B1, driven by an 8050 NPN (Q6) through 1K. Keep it low when silent,
+                          // a buzzer held on draws current all the time and heats the regulator.
+// Optional vibration motor. -1 means none is fitted. The board's 12-pin P2 header has GPIO18, 17, 16, 3 and 2
+// free. GPIO18 is P2 pin 1. Never wire a motor straight to a GPIO, it needs a driver (see docs/firmware-notes.md).
+#ifndef PIN_HAPTIC
+#define PIN_HAPTIC   -1   // or build with -D PIN_HAPTIC=18
+#endif
 
 // Panel is natively 240x280 portrait. Firmware runs landscape: 280 wide x 240 tall.
 // MADCTL = BGR (0x08) | MV (0x20) | one of MX (0x40) or MY (0x80).

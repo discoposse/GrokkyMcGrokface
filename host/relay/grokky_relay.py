@@ -1,0 +1,576 @@
+#!/usr/bin/env python3
+"""Grokky relay. Turns Grok Bot activity into faces and buzzes on Grokky McGrokface.
+
+One process, one path to the board:
+  * a poller reads the Deskboard "Bot status" tile, where Eric's bots post a line when a job
+    finishes, fails or needs him, and shows each new line on the face
+  * an optional MCP server (streamable HTTP) lets Grok Bot agents set a face, post a status,
+    play a buzz or read the face
+
+Both go through the same Board client, the same rules and the same buzz limits and quiet hours.
+Python 3.9 or newer, standard library only.
+
+  python3 grokky_relay.py                     run the poller (and the MCP server if enabled)
+  python3 grokky_relay.py --once --dry-run    read the tile once and print what it would do
+  python3 grokky_relay.py --test-line "Christie|Need your OK on the Diane reply"
+  python3 grokky_relay.py --print-config
+
+Settings come from a JSON file (default ~/.config/grokface/relay.json, see relay.example.json)
+and then these environment variables, which win:
+  GROKFACE_HOST          board address, e.g. grokface.local or a LAN number address
+  GROKFACE_TOKEN         board token, only if one was set in wifi setup
+  GROKKY_DESKBOARD_URL   Deskboard base URL, default http://127.0.0.1:8730
+  GROKKY_MCP_TOKEN       bearer token MCP clients must send. Setting it turns the MCP server on.
+  GROKKY_MCP_BIND        address for the MCP server, default 127.0.0.1
+  GROKKY_MCP_PORT        port for the MCP server, default 8788
+Nothing secret belongs in this repo. Keep the config file and tokens on the host.
+"""
+import argparse, copy, hmac, json, os, re, sys, threading, time, urllib.error, urllib.request
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # pragma: no cover
+    ZoneInfo = None
+
+VERSION = "0.1.0"
+STATES = ["idle", "thinking", "working", "waiting_on_you", "done", "error", "sleeping", "celebrate",
+          "confused", "oooh", "smug", "stare", "grin", "nervous", "blank", "excited", "smirk"]
+MOTIONS = ["auto", "none", "whoosh", "slide", "shake", "bounce", "lean", "nod"]
+BUZZES = ["tap", "chirp", "double", "alert", "long", "hello"]
+
+DEFAULTS = {
+    "deskboard_url": "http://127.0.0.1:8730",
+    "tile": "botstatus",
+    "poll_seconds": 15,
+    "board_host": "grokface.local",
+    "board_token": "",
+    "serve_port": 0,                 # set to 8787 to go through `grokface serve` on a USB host instead of Wi-Fi
+    "timezone": "America/New_York",
+    "quiet_hours": "22:00-08:00",    # no buzzing in this window. Empty string turns it off.
+    "faces_in_quiet_hours": True,    # the face still changes at night, it just stays silent
+    "min_buzz_gap_seconds": 60,
+    "max_buzzes_per_hour": 10,
+    "show_quiet": False,             # "nothing new" lines leave the face alone so it can fall asleep
+    "remind_minutes": 0,             # re-buzz a needs-you face this often until the case is tapped. 0 is off.
+    "max_reminders": 3,
+    "ack_text": "Got it",
+    "ignore_sources": [],
+    "silent_sources": [],            # shown on the face, never buzz
+    "rules": [],                     # extra rules, checked before the built-in ones: {"match": "regex", "class": "done", "source": "optional"}
+    "classes": {
+        "needs_you": {"state": "waiting_on_you", "buzz": "double", "priority": 4},
+        "error":     {"state": "error",          "buzz": "alert",  "priority": 3},
+        "done":      {"state": "done",           "buzz": "chirp",  "priority": 2},
+        "working":   {"state": "working",        "buzz": None,     "priority": 1},
+        "quiet":     {"state": "idle",           "buzz": None,     "priority": 0},
+    },
+    "mcp": {
+        "enabled": False,
+        "bind": "127.0.0.1",
+        "port": 8788,
+        "token": "",
+        "post_status_via_deskboard": True,   # post_status goes to the Deskboard tile, and the poller shows it
+        "allow_unthrottled_buzz": False,     # the buzz tool obeys quiet hours and limits unless this is true
+    },
+}
+
+# Built-in rules, first match wins. Checked against the status text, case-insensitive.
+BUILTIN_RULES = [
+    ("needs_you", r"\b(needs? (you|eric|your)|waiting (on|for) (you|eric)|your (ok|okay|call|go|yes|review|approval|input)"
+                  r"|approv\w*|sign[- ]?off|decide|decision|action needed|blocked|reply needed|ready for (you|review)"
+                  r"|draft (card )?ready|say \"?(send|push) it)\b"),
+    ("error", r"\b(fail(ed|ing|s|ure)?|errors?|errored|broken?|down|offline|declined|timed out|timeout"
+              r"|couldn'?t|can'?t|cannot|unable|crash(ed)?|stuck)\b"),
+    ("quiet", r"\b(nothing new|no new|no changes?|no card moves|no-?op|all clear|in sync|nothing to do|no action|quiet)\b"),
+    ("working", r"\b(starting|started|running|working on|in progress|drafting|syncing now|kicked off)\b"),
+]
+DEFAULT_CLASS = "done"   # bots post when a job finishes, so an unmatched line means "finished"
+
+LINE_RE = re.compile(r"^\s*(\d{1,2}:\d{2}\s?[AaPp][Mm])\s{2,}(.+?)\s{2,}(.*\S)\s*$")
+
+
+def log(*a):
+    print(datetime.now().strftime("%H:%M:%S"), *a, flush=True)
+
+
+# ------------------------------------------------------------------ config
+def deep_merge(base, over):
+    out = copy.deepcopy(base)
+    for k, v in (over or {}).items():
+        out[k] = deep_merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
+def load_config(path=None, env=None):
+    env = os.environ if env is None else env
+    cfg = copy.deepcopy(DEFAULTS)
+    path = path or env.get("GROKKY_RELAY_CONFIG") or os.path.expanduser("~/.config/grokface/relay.json")
+    if path and os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            cfg = deep_merge(cfg, json.load(f))
+    if env.get("GROKFACE_HOST"): cfg["board_host"] = env["GROKFACE_HOST"]
+    if env.get("GROKFACE_TOKEN"): cfg["board_token"] = env["GROKFACE_TOKEN"]
+    if env.get("GROKKY_DESKBOARD_URL"): cfg["deskboard_url"] = env["GROKKY_DESKBOARD_URL"]
+    if env.get("GROKKY_MCP_TOKEN"): cfg["mcp"]["token"] = env["GROKKY_MCP_TOKEN"]; cfg["mcp"]["enabled"] = True
+    if env.get("GROKKY_MCP_BIND"): cfg["mcp"]["bind"] = env["GROKKY_MCP_BIND"]
+    if env.get("GROKKY_MCP_PORT"): cfg["mcp"]["port"] = int(env["GROKKY_MCP_PORT"])
+    return cfg
+
+
+def redacted(cfg):
+    c = copy.deepcopy(cfg)
+    if c.get("board_token"): c["board_token"] = "(set)"
+    if c["mcp"].get("token"): c["mcp"]["token"] = "(set)"
+    return c
+
+
+# ------------------------------------------------------------------ status lines
+def parse_line(line):
+    """'9:24 AM  Christie  Junk archive done' -> ('9:24 AM', 'Christie', 'Junk archive done')."""
+    m = LINE_RE.match(line or "")
+    if not m:
+        return None, "", (line or "").strip()
+    return m.group(1), m.group(2).strip(), m.group(3).strip()
+
+
+def classify(source, text, cfg):
+    for r in cfg.get("rules") or []:
+        if r.get("source") and r["source"].lower() != (source or "").lower():
+            continue
+        if re.search(r.get("match", "(?!)"), text, re.I):
+            return r.get("class", DEFAULT_CLASS)
+    for cls, rx in BUILTIN_RULES:
+        if re.search(rx, text, re.I):
+            return cls
+    return DEFAULT_CLASS
+
+
+def new_lines(prev, items):
+    """Lines in `items` (newest first) that were not there last time. Repeated identical lines count."""
+    if prev is None:
+        return []
+    if not prev:
+        return list(items)
+    # find where the old list starts inside the new one: the longest suffix of new that is a prefix of old
+    for start in range(len(items) + 1):
+        tail = items[start:]
+        if tail == prev[:len(tail)]:
+            return items[:start]
+    return list(items)
+
+
+def face_text(source, text):
+    return f"{source}\n{text}" if source else text
+
+
+# ------------------------------------------------------------------ time and limits
+def parse_hhmm(s):
+    h, m = s.strip().split(":")
+    return int(h) * 60 + int(m)
+
+
+def in_quiet_hours(cfg, now=None):
+    span = (cfg.get("quiet_hours") or "").strip()
+    if not span:
+        return False
+    now = now or datetime.now(ZoneInfo(cfg["timezone"]) if ZoneInfo else None)
+    a, b = (parse_hhmm(x) for x in span.split("-"))
+    t = now.hour * 60 + now.minute
+    return (a <= t < b) if a < b else (t >= a or t < b)
+
+
+class Throttle:
+    def __init__(self, cfg, clock=time.time):
+        self.cfg, self.clock, self.times = cfg, clock, []
+
+    def why_not(self, now_dt=None):
+        """None if a buzz may play now, else a short reason."""
+        if in_quiet_hours(self.cfg, now_dt):
+            return "quiet hours"
+        t = self.clock()
+        self.times = [x for x in self.times if t - x < 3600]
+        if self.times and t - self.times[-1] < self.cfg["min_buzz_gap_seconds"]:
+            return "too soon after the last buzz"
+        if len(self.times) >= self.cfg["max_buzzes_per_hour"]:
+            return "hourly buzz limit"
+        return None
+
+    def note(self):
+        self.times.append(self.clock())
+
+    def left_this_hour(self):
+        t = self.clock()
+        return max(0, self.cfg["max_buzzes_per_hour"] - len([x for x in self.times if t - x < 3600]))
+
+
+# ------------------------------------------------------------------ HTTP helpers
+def http_json(method, url, body=None, headers=None, timeout=6):
+    data = None if body is None else json.dumps(body).encode()
+    h = {"accept": "application/json"}
+    if data is not None: h["content-type"] = "application/json"
+    h.update(headers or {})
+    req = urllib.request.Request(url, data=data, method=method, headers=h)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read().decode() or "null")
+    except urllib.error.HTTPError as e:
+        try: return e.code, json.loads(e.read().decode() or "null")
+        except Exception: return e.code, None
+
+
+class Board:
+    """The one way to the device. Wi-Fi (POST /cmd on the board) or the USB bridge (`grokface serve`)."""
+
+    def __init__(self, cfg, dry_run=False):
+        self.cfg, self.dry, self.lock = cfg, dry_run, threading.Lock()
+
+    def _base(self):
+        h = self.cfg["board_host"]
+        return h if h.startswith("http") else f"http://{h}"
+
+    def send(self, msg):
+        if self.dry:
+            log("dry-run, would send", json.dumps(msg))
+            return {"ok": True, "dry_run": True}
+        with self.lock:
+            if self.cfg.get("serve_port"):
+                code, r = http_json("POST", f"http://127.0.0.1:{self.cfg['serve_port']}/status", msg)
+            else:
+                hdr = {"x-grokface-token": self.cfg["board_token"]} if self.cfg.get("board_token") else {}
+                code, r = http_json("POST", self._base() + "/cmd", msg, hdr)
+        if code == 401:
+            raise RuntimeError("the board wants a token (set GROKFACE_TOKEN)")
+        return r or {"ok": False, "err": f"http {code}"}
+
+    def status(self):
+        if self.dry:
+            return {"ok": True, "dry_run": True, "state": "idle"}
+        with self.lock:
+            if self.cfg.get("serve_port"):
+                code, r = http_json("POST", f"http://127.0.0.1:{self.cfg['serve_port']}/status", {"cmd": "ping"})
+            else:
+                code, r = http_json("GET", self._base() + "/status")
+        return r or {"ok": False, "err": f"http {code}"}
+
+
+class Deskboard:
+    def __init__(self, cfg):
+        self.cfg = cfg
+
+    def items(self):
+        code, w = http_json("GET", f"{self.cfg['deskboard_url'].rstrip('/')}/api/widgets/{self.cfg['tile']}")
+        if code != 200 or not isinstance(w, dict):
+            raise RuntimeError(f"Deskboard tile read failed (HTTP {code})")
+        return [str(x) for x in w.get("items") or []]
+
+    def post(self, source, text):
+        code, r = http_json("POST", f"{self.cfg['deskboard_url'].rstrip('/')}/api/widgets/{self.cfg['tile']}/post",
+                            {"source": source, "text": text})
+        return code == 200 or code == 201, r
+
+
+# ------------------------------------------------------------------ the relay
+class Relay:
+    def __init__(self, cfg, board, deskboard, clock=time.time):
+        self.cfg, self.board, self.desk, self.clock = cfg, board, deskboard, clock
+        self.throttle = Throttle(cfg, clock)
+        self.prev = None
+        self.lock = threading.Lock()
+        self.last = None             # what we last put on the face, for get_state
+        self.waiting = None          # {"since_uptime": n, "reminders": k, "next_at": t} while a needs-you face waits
+        self.last_event_key = None
+
+    def _buzz_ok(self, buzz, force=False, now_dt=None):
+        if not buzz:
+            return None, None
+        if force:
+            return buzz, None
+        why = self.throttle.why_not(now_dt)
+        return (None, why) if why else (buzz, None)
+
+    def show(self, source, text, cls, origin="deskboard", now_dt=None):
+        """Put one classified status on the face, with its buzz when the limits allow."""
+        c = self.cfg["classes"].get(cls) or self.cfg["classes"][DEFAULT_CLASS]
+        quiet_night = in_quiet_hours(self.cfg, now_dt)
+        if cls == "quiet" and not self.cfg["show_quiet"]:
+            log(f"skip  [{cls}] {source}: {text}")
+            return {"ok": True, "skipped": "quiet line"}
+        if quiet_night and not self.cfg["faces_in_quiet_hours"]:
+            log(f"skip  [{cls}] {source}: {text} (quiet hours)")
+            return {"ok": True, "skipped": "quiet hours"}
+        buzz = None if source in self.cfg["silent_sources"] else c.get("buzz")
+        buzz, why = self._buzz_ok(buzz, now_dt=now_dt)
+        msg = {"state": c["state"], "text": face_text(source, text)}
+        if buzz: msg["buzz"] = buzz
+        r = self.board.send(msg)
+        if buzz and r.get("ok"): self.throttle.note()
+        log(f"face  [{cls}] {source}: {text} -> {c['state']}" + (f" + {buzz}" if buzz else "") + (f" (no buzz: {why})" if why else ""))
+        with self.lock:
+            self.last = {"class": cls, "source": source, "text": text, "state": c["state"], "buzz": buzz,
+                         "origin": origin, "at": datetime.now().isoformat(timespec="seconds")}
+            if cls == "needs_you":
+                st = self.board.status()
+                self.waiting = {"since_uptime": st.get("uptime_s", 0), "reminders": 0,
+                                "next_at": self.clock() + self.cfg["remind_minutes"] * 60}
+            else:
+                self.waiting = None
+        return r
+
+    def handle_items(self, items, now_dt=None):
+        fresh = new_lines(self.prev, items)
+        self.prev = list(items)
+        if not fresh:
+            return None
+        parsed = []
+        for i, line in enumerate(fresh):           # fresh is newest first
+            _, src, txt = parse_line(line)
+            if src in self.cfg["ignore_sources"]:
+                continue
+            cls = classify(src, txt, self.cfg)
+            pri = (self.cfg["classes"].get(cls) or {}).get("priority", 0)
+            parsed.append((pri, -i, src, txt, cls))
+            if len(fresh) > 1: log(f"new   [{cls}] {src}: {txt}")
+        if not parsed:
+            return None
+        pri, _, src, txt, cls = max(parsed)       # several at once: show the most urgent, newest on a tie
+        return self.show(src, txt, cls, now_dt=now_dt)
+
+    def check_ack_and_remind(self):
+        """A tap on the case while a needs-you face waits counts as "seen". Reminders stop."""
+        if not self.waiting:
+            return
+        st = self.board.status()
+        ev, age, up = st.get("last_event"), st.get("last_event_age_s"), st.get("uptime_s")
+        if ev in ("tap", "double_tap", "boot_short") and age is not None and up is not None:
+            at = up - age
+            key = (ev, at)
+            if at >= self.waiting["since_uptime"] and key != self.last_event_key:
+                self.last_event_key = key
+                self.waiting = None
+                self.board.send({"state": "done", "text": self.cfg["ack_text"], "ttl": 5})
+                log("ack   tapped, needs-you cleared")
+                return
+        w = self.waiting
+        if self.cfg["remind_minutes"] and w["reminders"] < self.cfg["max_reminders"] and self.clock() >= w["next_at"]:
+            w["reminders"] += 1
+            w["next_at"] = self.clock() + self.cfg["remind_minutes"] * 60
+            buzz, why = self._buzz_ok("double")
+            if buzz:
+                self.board.send({"cmd": "buzz", "pattern": buzz}); self.throttle.note()
+                log(f"remind needs-you, reminder {w['reminders']}")
+            else:
+                log(f"remind skipped ({why})")
+
+    def poll_once(self):
+        items = self.desk.items()
+        if self.prev is None:
+            self.prev = list(items)                # start quiet: lines already on the tile are old news
+            log(f"start {len(items)} lines already on the tile, waiting for new ones")
+            return None
+        return self.handle_items(items)
+
+    def run(self, stop):
+        backoff = self.cfg["poll_seconds"]
+        while not stop.is_set():
+            try:
+                self.poll_once()
+                self.check_ack_and_remind()
+                backoff = self.cfg["poll_seconds"]
+            except Exception as e:  # keep going, the board or Deskboard may be restarting
+                log(f"warn  {e}")
+                backoff = min(backoff * 2, 300)
+            stop.wait(backoff)
+
+
+# ------------------------------------------------------------------ MCP server (streamable HTTP, JSON responses)
+MCP_PROTOCOL = "2025-06-18"
+TOOLS = [
+    {"name": "set_face", "description": "Show a face on Grokky, Eric's desk status display. Optional short text (two lines fit), progress bar, motion and buzz.",
+     "inputSchema": {"type": "object", "properties": {
+         "state": {"type": "string", "enum": STATES},
+         "text": {"type": "string", "maxLength": 120},
+         "progress": {"type": "integer", "minimum": 0, "maximum": 100},
+         "ttl": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "seconds before the face falls back to idle"},
+         "motion": {"type": "string", "enum": MOTIONS},
+         "buzz": {"type": "string", "enum": BUZZES, "description": "subject to quiet hours and buzz limits"}},
+         "required": ["state"], "additionalProperties": False}},
+    {"name": "post_status", "description": "Report a bot status line, the same kind bots post to the Deskboard Bot status tile. Grokky picks the face and buzz from the words (needs you, failed, done, nothing new). Plain text, no secrets, links or private mail.",
+     "inputSchema": {"type": "object", "properties": {
+         "text": {"type": "string", "maxLength": 120}, "source": {"type": "string", "maxLength": 24, "description": "your short bot name"}},
+         "required": ["text", "source"], "additionalProperties": False}},
+    {"name": "buzz", "description": "Play a buzz pattern on Grokky. tap, chirp (done), double (needs you), alert (error), long, hello. Silent in quiet hours or when the hourly limit is used up.",
+     "inputSchema": {"type": "object", "properties": {"pattern": {"type": "string", "enum": BUZZES}},
+                     "required": ["pattern"], "additionalProperties": False}},
+    {"name": "get_state", "description": "Read what Grokky shows now, its firmware, the last status the relay showed, and whether buzzing is allowed right now.",
+     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
+]
+
+
+class Mcp:
+    def __init__(self, relay):
+        self.relay, self.cfg = relay, relay.cfg
+
+    def call(self, name, a):
+        r = self.relay
+        if name == "set_face":
+            if a.get("state") not in STATES: raise ValueError("unknown state")
+            msg = {"state": a["state"]}
+            for k in ("text", "progress", "ttl", "motion"):
+                if a.get(k) is not None: msg[k] = a[k]
+            why = None
+            if a.get("buzz"):
+                if a["buzz"] not in BUZZES: raise ValueError("unknown buzz")
+                b, why = r._buzz_ok(a["buzz"], force=self.cfg["mcp"]["allow_unthrottled_buzz"])
+                if b: msg["buzz"] = b
+            res = r.board.send(msg)
+            if msg.get("buzz") and res.get("ok"): r.throttle.note()
+            with r.lock:
+                r.last = {"class": None, "source": "mcp", "text": a.get("text"), "state": a["state"], "buzz": msg.get("buzz"),
+                          "origin": "mcp", "at": datetime.now().isoformat(timespec="seconds")}
+            return {"board": res, "buzz_skipped": why}
+        if name == "post_status":
+            src = " ".join(str(a.get("source", "")).split())[:24]
+            txt = " ".join(str(a.get("text", "")).split())[:120]
+            if not src or not txt: raise ValueError("source and text are required")
+            if self.cfg["mcp"]["post_status_via_deskboard"]:
+                try:
+                    ok, _ = r.desk.post(src, txt)
+                    if ok: return {"posted": "deskboard", "note": "Grokky shows it on the next poll"}
+                except Exception as e:
+                    log(f"warn  deskboard post failed, showing directly: {e}")
+            cls = classify(src, txt, self.cfg)
+            return {"posted": "grokky", "class": cls, "board": r.show(src, txt, cls, origin="mcp")}
+        if name == "buzz":
+            p = a.get("pattern")
+            if p not in BUZZES: raise ValueError("unknown pattern")
+            b, why = r._buzz_ok(p, force=self.cfg["mcp"]["allow_unthrottled_buzz"])
+            if not b: return {"played": False, "reason": why}
+            res = r.board.send({"cmd": "buzz", "pattern": b})
+            if res.get("ok"): r.throttle.note()
+            return {"played": bool(res.get("ok")), "board": res}
+        if name == "get_state":
+            st = r.board.status()
+            keep = {k: st.get(k) for k in ("ok", "state", "text", "progress", "v", "uptime_s", "buzz", "last_event", "last_event_age_s") if k in st}
+            with r.lock:
+                return {"board": keep, "last_shown": r.last, "waiting_for_tap": bool(r.waiting),
+                        "quiet_hours": in_quiet_hours(self.cfg), "buzzes_left_this_hour": r.throttle.left_this_hour()}
+        raise KeyError(name)
+
+    def rpc(self, req):
+        """One JSON-RPC message in, a reply dict out (None for notifications)."""
+        mid, method, params = req.get("id"), req.get("method"), req.get("params") or {}
+        ok = lambda result: {"jsonrpc": "2.0", "id": mid, "result": result}
+        err = lambda code, m: {"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": m}}
+        if mid is None:
+            return None                           # notifications/initialized and friends
+        if method == "initialize":
+            want = params.get("protocolVersion") or MCP_PROTOCOL
+            return ok({"protocolVersion": want if want in ("2025-06-18", "2025-03-26") else MCP_PROTOCOL,
+                       "capabilities": {"tools": {"listChanged": False}},
+                       "serverInfo": {"name": "grokky", "version": VERSION},
+                       "instructions": "Grokky McGrokface is Eric's desk status face. Use post_status when a job finishes, fails or needs Eric. Keep text short and plain, no secrets or links."})
+        if method == "ping":
+            return ok({})
+        if method == "tools/list":
+            return ok({"tools": TOOLS})
+        if method == "tools/call":
+            name, args = params.get("name"), params.get("arguments") or {}
+            try:
+                out = self.call(name, args)
+                return ok({"content": [{"type": "text", "text": json.dumps(out)}], "structuredContent": out, "isError": False})
+            except KeyError:
+                return err(-32602, f"unknown tool {name}")
+            except Exception as e:
+                return ok({"content": [{"type": "text", "text": f"Grokky could not do that: {e}"}], "isError": True})
+        return err(-32601, f"method not found: {method}")
+
+
+def make_mcp_handler(mcp, token):
+    class H(BaseHTTPRequestHandler):
+        server_version = "grokky-mcp"
+        def log_message(self, *a): pass
+        def _send(self, code, obj=None, extra=None):
+            b = b"" if obj is None else (json.dumps(obj) + "\n").encode()
+            self.send_response(code)
+            if obj is not None: self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(b)))
+            for k, v in (extra or {}).items(): self.send_header(k, v)
+            self.end_headers(); self.wfile.write(b)
+        def _authed(self):
+            got = self.headers.get("authorization", "")
+            return bool(token) and hmac.compare_digest(got.encode(), f"Bearer {token}".encode())
+        def do_GET(self):
+            if self.path == "/health": return self._send(200, {"ok": True})
+            if self.path.startswith("/mcp"): return self._send(405, None, {"allow": "POST"})   # no server-initiated stream
+            self._send(404, {"error": "not found"})
+        def do_DELETE(self):
+            self._send(405, None, {"allow": "POST"})
+        def do_POST(self):
+            if not self.path.startswith("/mcp"): return self._send(404, {"error": "not found"})
+            if not self._authed(): return self._send(401, {"error": "unauthorized"}, {"www-authenticate": "Bearer"})
+            n = int(self.headers.get("content-length") or 0)
+            if n > 65536: return self._send(413, {"error": "too large"})
+            try: body = json.loads(self.rfile.read(n) or b"null")
+            except Exception: return self._send(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
+            batch = body if isinstance(body, list) else [body]
+            if not all(isinstance(m, dict) for m in batch):
+                return self._send(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}})
+            replies = [x for x in (mcp.rpc(m) for m in batch) if x is not None]
+            if not replies: return self._send(202)
+            self._send(200, replies if isinstance(body, list) else replies[0])
+    return H
+
+
+def start_mcp(relay):
+    m = relay.cfg["mcp"]
+    if not m.get("token"):
+        raise SystemExit("MCP is on but GROKKY_MCP_TOKEN is not set. Set a long random token on the host, never in the repo.")
+    srv = ThreadingHTTPServer((m["bind"], int(m["port"])), make_mcp_handler(Mcp(relay), m["token"]))
+    threading.Thread(target=srv.serve_forever, name="mcp", daemon=True).start()
+    log(f"mcp   listening on {m['bind']}:{m['port']} /mcp")
+    return srv
+
+
+# ------------------------------------------------------------------ main
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Grokky relay: Grok Bot activity to Grokky McGrokface")
+    ap.add_argument("--config")
+    ap.add_argument("--once", action="store_true", help="read the tile once, show the newest line, and exit")
+    ap.add_argument("--dry-run", action="store_true", help="print what would be sent instead of sending")
+    ap.add_argument("--mcp", action="store_true", help="also run the MCP server (needs GROKKY_MCP_TOKEN)")
+    ap.add_argument("--no-mcp", action="store_true")
+    ap.add_argument("--test-line", metavar="SOURCE|TEXT", help="classify one line, show it on the face and exit")
+    ap.add_argument("--print-config", action="store_true")
+    a = ap.parse_args(argv)
+    cfg = load_config(a.config)
+    if a.mcp: cfg["mcp"]["enabled"] = True
+    if a.no_mcp: cfg["mcp"]["enabled"] = False
+    if a.print_config:
+        print(json.dumps(redacted(cfg), indent=2)); return 0
+    relay = Relay(cfg, Board(cfg, a.dry_run), Deskboard(cfg))
+    if a.test_line:
+        src, _, txt = a.test_line.partition("|")
+        if not txt: src, txt = "", src
+        cls = classify(src.strip(), txt.strip(), cfg)
+        print(json.dumps({"class": cls, "result": relay.show(src.strip(), txt.strip(), cls, origin="test")}))
+        return 0
+    if a.once:
+        items = relay.desk.items()
+        relay.prev = items[1:]                    # treat only the newest line as new
+        r = relay.handle_items(items)
+        print(json.dumps(r)); return 0
+    stop = threading.Event()
+    if cfg["mcp"]["enabled"]:
+        start_mcp(relay)
+    import signal
+    for s in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(s, lambda *_: stop.set())
+    log(f"grokky relay {VERSION}, tile {cfg['tile']} every {cfg['poll_seconds']}s, quiet hours {cfg['quiet_hours'] or 'off'}")
+    relay.run(stop)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

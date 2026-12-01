@@ -5,6 +5,9 @@
 //   {"cmd":"wifi_status"}   {"cmd":"wifi_scan"}                       (USB or Wi-Fi)
 //   {"cmd":"wifi_set","ssid":"Home","pass":"...","host":"grokface","token":""}   (USB only)
 //   {"cmd":"wifi_forget"}                                             (USB only)
+//   {"cmd":"buzz","pattern":"double"}   {"cmd":"buzz","hz":2700,"ms":150}   {"cmd":"buzz","pattern":"stop"}
+//   {"cmd":"buzz_config","volume":40,"haptic":true}                   (saved on the board)
+//   {"state":"waiting_on_you","text":"...","buzz":"double"}           (a face and a buzz together)
 // Reply: one JSON line, e.g. {"ok":true,"ack":"working","progress":40}
 
 #include <Arduino.h>
@@ -23,8 +26,9 @@
 #include "face_render.h"
 #include "timing.h"
 #include "web_page.h"
+#include "buzz_patterns.h"
 
-#define FW_VERSION "0.3.1"
+#define FW_VERSION "0.3.2"
 
 GFXcanvas16 *cv = nullptr;
 
@@ -33,6 +37,7 @@ enum Evt : uint8_t { EV_NONE, EV_TAP, EV_DOUBLE_TAP, EV_SHAKE };
 static QueueHandle_t evq = nullptr;
 static volatile uint8_t imuWho = 0;     // WHO_AM_I readback (expect 0x05)
 static volatile bool imuOk = false;
+static volatile uint32_t imuMuteUntil = 0;  // set while the buzzer or motor plays, so its own shaking is not read as a tap
 
 static bool imuWrite(uint8_t reg, uint8_t v) {
   Wire.beginTransmission(IMU_ADDR); Wire.write(reg); Wire.write(v);
@@ -73,7 +78,7 @@ static void imuTask(void *) {
     float j = 0;
     if (havePrev) j = sqrtf((x - px) * (x - px) + (y - py) * (y - py) + (z - pz) * (z - pz));
     px = x; py = y; pz = z; havePrev = true;
-    if (now - t0 < IMU_BOOT_IGNORE_MS || now < cooldownUntil) { cluster = 0; nh = 0; continue; }
+    if (now - t0 < IMU_BOOT_IGNORE_MS || now < cooldownUntil || (int32_t)(imuMuteUntil - now) > 0) { cluster = 0; nh = 0; continue; }
 
     if (j > IMU_JERK_SPIKE_G && now - lastHit > IMU_SPIKE_GAP_MS) {
       lastHit = now;
@@ -311,6 +316,10 @@ static void addText(JsonDocument &d) {
   d["text"] = t;
 }
 static bool wifiCommand(const char *cmd, JsonDocument &doc);
+static bool buzzCommand(const char *cmd, JsonDocument &doc);
+static void buzzFill(JsonObject b);
+static int buzzForMessage(JsonDocument &doc);
+static void buzzPattern(int i);
 static void replyErr(const char *err) {
   JsonDocument d; d["ok"] = false; d["err"] = err; reply(d);
 }
@@ -325,6 +334,7 @@ static void replyStatus(const char *ackName) {
   d["imu"] = imuOk;
   d["imu_who"] = (int)imuWho;
   d["v"] = FW_VERSION;
+  buzzFill(d["buzz"].to<JsonObject>());
   wifiFill(d["wifi"].to<JsonObject>());
   reply(d);
 }
@@ -343,6 +353,7 @@ static void handleLine(char *line) {
       replyStatus("brightness"); return;
     }
     if (wifiCommand(cmd, doc)) return;
+    if (buzzCommand(cmd, doc)) return;
     replyErr("unknown_cmd"); return;
   }
 
@@ -352,13 +363,19 @@ static void handleLine(char *line) {
   const char *xs = doc["exit"] | (const char *)nullptr;
   if (xs) { ex = parseExit(xs); if (ex < 0) { replyErr("unknown_exit"); return; } }
 
+  int bz = buzzForMessage(doc);                 // optional "buzz":"double" next to a face or a motion
+  if (bz == -2) { replyErr("unknown_buzz"); return; }
+
   const char *st = doc["state"] | (const char *)nullptr;
   if (!st) {
     // {"motion":"shake"} on its own plays a motion on the current face
     if (ms) {
       startMotion(mo == MO_AUTO ? defaultMotion(state) : (Motion)mo); if (xs) exitMotion = (ExitMotion)ex;
       lastMsg = millis();
-      JsonDocument d; d["ok"] = true; d["ack"] = "motion"; d["motion"] = MOTION_NAMES[motion]; reply(d); return;
+      buzzPattern(bz);
+      JsonDocument d; d["ok"] = true; d["ack"] = "motion"; d["motion"] = MOTION_NAMES[motion];
+      if (bz >= 0) d["buzz"] = BUZZ_PATTERNS[bz].name;
+      reply(d); return;
     }
     replyErr("missing_state"); return;
   }
@@ -372,11 +389,13 @@ static void handleLine(char *line) {
 
   lastMsg = millis();
   setState((FaceState)s, text, prog, ttl, (Motion)mo, (ExitMotion)ex);
+  buzzPattern(bz);
   JsonDocument d;
   d["ok"] = true;
   d["ack"] = STATE_NAMES[s];
   if (prog >= 0) d["progress"] = prog;
   if (motion != MO_NONE) d["motion"] = MOTION_NAMES[motion];
+  if (bz >= 0) d["buzz"] = BUZZ_PATTERNS[bz].name;
   reply(d);
 }
 
@@ -533,6 +552,118 @@ static void wifiLoop(uint32_t now) {
   if (webStarted) web.handleClient();
 }
 
+// ------------------------------------------------------------------ buzzer and vibration motor
+// A small task plays patterns so step timing does not wait on frame drawing.
+// The onboard buzzer is passive: it needs a square wave, and the pin must end low.
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+#define LEDC_ATTACH(pin, ch, hz, bits) ledcAttachChannel(pin, hz, bits, ch)
+#define LEDC_FREQ(pin, ch, hz, bits)   ledcChangeFrequency(pin, hz, bits)
+#define LEDC_DUTY(pin, ch, d)          ledcWrite(pin, d)
+#else
+#define LEDC_ATTACH(pin, ch, hz, bits) (ledcSetup(ch, hz, bits), ledcAttachPin(pin, ch), true)
+#define LEDC_FREQ(pin, ch, hz, bits)   ledcChangeFrequency(ch, hz, bits)
+#define LEDC_DUTY(pin, ch, d)          ledcWrite(ch, d)
+#endif
+#define BZ_CH 0              // own timer, away from the backlight that analogWrite puts on a high channel
+#define HAPTIC_CH 2
+#define BZ_MAX_STEPS 8
+struct BuzzReq { BuzzStep s[BZ_MAX_STEPS]; uint8_t n; };
+static QueueHandle_t bzq = nullptr;
+static volatile int bzVolume = BUZZ_VOLUME_DEFAULT;
+static volatile bool bzHaptic = HAPTIC_DEFAULT_ON;
+static bool bzReady = false;
+static const bool HAPTIC_HW = PIN_HAPTIC >= 0;
+
+static void buzzHw(uint16_t hz) {
+  if (!bzReady) return;
+  uint32_t d = buzzDuty(bzVolume);
+  if (hz && d) { LEDC_FREQ(PIN_BUZZER, BZ_CH, hz, 10); LEDC_DUTY(PIN_BUZZER, BZ_CH, d); }
+  else LEDC_DUTY(PIN_BUZZER, BZ_CH, 0);
+#if PIN_HAPTIC >= 0
+  LEDC_DUTY(PIN_HAPTIC, HAPTIC_CH, (hz && bzHaptic) ? HAPTIC_DUTY : 0);
+#endif
+}
+
+static void buzzTask(void *) {
+  BuzzReq r;
+  for (;;) {
+    if (xQueueReceive(bzq, &r, portMAX_DELAY) != pdTRUE) continue;
+  play:
+    imuMuteUntil = millis() + buzzTotalMs(r.s, r.n) + BUZZ_IMU_SETTLE_MS;
+    for (uint8_t i = 0; i < r.n; i++) {
+      buzzHw(r.s[i].hz);
+      BuzzReq next;
+      if (xQueueReceive(bzq, &next, pdMS_TO_TICKS(r.s[i].ms)) == pdTRUE) { r = next; buzzHw(0); goto play; }  // a newer buzz wins
+    }
+    buzzHw(0);
+  }
+}
+
+static void buzzInit() {
+  prefs.begin("gfbuzz", true);
+  bzVolume = constrain((int)prefs.getInt("vol", BUZZ_VOLUME_DEFAULT), 0, 100);
+  bzHaptic = prefs.getBool("haptic", HAPTIC_DEFAULT_ON);
+  prefs.end();
+  bzReady = LEDC_ATTACH(PIN_BUZZER, BZ_CH, 2700, 10);
+  if (bzReady) LEDC_DUTY(PIN_BUZZER, BZ_CH, 0);
+  else { pinMode(PIN_BUZZER, OUTPUT); digitalWrite(PIN_BUZZER, LOW); }
+#if PIN_HAPTIC >= 0
+  pinMode(PIN_HAPTIC, OUTPUT); digitalWrite(PIN_HAPTIC, LOW);
+  if (LEDC_ATTACH(PIN_HAPTIC, HAPTIC_CH, HAPTIC_PWM_HZ, 8)) LEDC_DUTY(PIN_HAPTIC, HAPTIC_CH, 0);
+#endif
+  bzq = xQueueCreate(2, sizeof(BuzzReq));
+  xTaskCreatePinnedToCore(buzzTask, "buzz", 2048, nullptr, 2, nullptr, 1);
+}
+
+static bool buzzPlay(const BuzzStep *s, uint8_t n) {
+  if (!bzq) return false;
+  BuzzReq r; r.n = n > BZ_MAX_STEPS ? BZ_MAX_STEPS : n;
+  for (uint8_t i = 0; i < r.n; i++) r.s[i] = s[i];
+  if (xQueueSend(bzq, &r, 0) != pdTRUE) { xQueueReset(bzq); xQueueSend(bzq, &r, 0); }
+  return true;
+}
+static void buzzFill(JsonObject b) {
+  b["volume"] = (int)bzVolume; b["haptic"] = (bool)bzHaptic; b["haptic_hw"] = HAPTIC_HW; b["ready"] = bzReady;
+}
+
+// -1 no buzz asked for, -2 unknown name, else a BUZZ_PATTERNS index.
+static int buzzForMessage(JsonDocument &doc) {
+  const char *b = doc["buzz"] | (const char *)nullptr;
+  if (!b || !b[0] || !strcmp(b, "none")) return -1;
+  int i = findBuzzPattern(b);
+  return i < 0 ? -2 : i;
+}
+static void buzzPattern(int i) { if (i >= 0) buzzPlay(BUZZ_PATTERNS[i].steps, BUZZ_PATTERNS[i].n); }
+
+// {"cmd":"buzz", ...} and {"cmd":"buzz_config", ...}. Returns false when cmd is something else.
+static bool buzzCommand(const char *cmd, JsonDocument &doc) {
+  if (!strcmp(cmd, "buzz")) {
+    const char *pat = doc["pattern"] | (const char *)nullptr;
+    JsonDocument d; d["ok"] = true; d["ack"] = "buzz";
+    if (pat && !strcmp(pat, "stop")) { buzzPlay(nullptr, 0); d["pattern"] = "stop"; reply(d); return true; }
+    if (pat) {
+      int i = findBuzzPattern(pat);
+      if (i < 0) { replyErr("unknown_buzz"); return true; }
+      buzzPlay(BUZZ_PATTERNS[i].steps, BUZZ_PATTERNS[i].n);
+      d["pattern"] = BUZZ_PATTERNS[i].name; d["ms"] = buzzTotalMs(BUZZ_PATTERNS[i].steps, BUZZ_PATTERNS[i].n);
+    } else {
+      BuzzStep one = {(uint16_t)constrain((int)(doc["hz"] | 2700), 200, 8000), (uint16_t)constrain((int)(doc["ms"] | 120), 10, BUZZ_MAX_MS)};
+      buzzPlay(&one, 1);
+      d["hz"] = one.hz; d["ms"] = one.ms;
+    }
+    buzzFill(d["buzz"].to<JsonObject>());
+    reply(d); return true;
+  }
+  if (!strcmp(cmd, "buzz_config")) {
+    if (!doc["volume"].isNull()) bzVolume = constrain((int)(doc["volume"] | BUZZ_VOLUME_DEFAULT), 0, 100);
+    if (!doc["haptic"].isNull()) bzHaptic = doc["haptic"].as<bool>();
+    prefs.begin("gfbuzz", false); prefs.putInt("vol", bzVolume); prefs.putBool("haptic", bzHaptic); prefs.end();
+    JsonDocument d; d["ok"] = true; d["ack"] = "buzz_config"; buzzFill(d["buzz"].to<JsonObject>()); reply(d);
+    return true;
+  }
+  return false;
+}
+
 // ---- USB / Wi-Fi commands
 static void replyWifi(const char *ack) {
   JsonDocument d; d["ok"] = true; d["ack"] = ack; wifiFill(d["wifi"].to<JsonObject>()); reply(d);
@@ -649,6 +780,7 @@ static void webStatus() {
   addText(d);
   if (progress >= 0) d["progress"] = progress;
   d["uptime_s"] = millis() / 1000; d["imu"] = imuOk; d["v"] = FW_VERSION;
+  buzzFill(d["buzz"].to<JsonObject>());
   if (lastEvent) { d["last_event"] = lastEvent; d["last_event_age_s"] = (millis() - lastEventAt) / 1000; }
   wifiFill(d["wifi"].to<JsonObject>());
   reply(d);
@@ -703,6 +835,7 @@ void setup() {
   Serial.setRxBufferSize(2048);
   Serial.begin(115200);
   lcd_init();
+  buzzInit();
   pinMode(PIN_BTN_BOOT, INPUT_PULLUP);
   evq = xQueueCreate(8, sizeof(uint8_t));
   xTaskCreatePinnedToCore(imuTask, "imu", 4096, nullptr, 2, nullptr, 0);

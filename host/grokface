@@ -8,6 +8,7 @@
 //   grokface flash [--dry-run] [--force]     (build + upload the firmware, then ping)
 //   grokface monitor                         (watch what the board prints)
 //   grokface wifi setup | status | scan | forget   (firmware 0.3.0 or newer)
+//   grokface buzz <pattern> | test | stop | tone | volume N | haptic on|off   (firmware 0.3.2 or newer)
 //
 // Where commands go
 //   default                 USB. If `serve` is running, through it. Otherwise the CLI opens the port directly.
@@ -38,6 +39,10 @@ const ALIASES = {
 };
 const MOTIONS = ['auto', 'none', 'whoosh', 'slide', 'shake', 'bounce', 'lean', 'nod'];
 const EXITS = ['auto', 'none', 'slideout'];
+const BUZZES = ['tap', 'chirp', 'double', 'alert', 'long', 'hello'];
+const BUZZ_ALIASES = { done: 'chirp', needs_you: 'double', waiting: 'double', waiting_on_you: 'double', error: 'alert' };
+const BUZZ_MEANING = { tap: 'one short tick', chirp: 'two rising notes (a task finished)', double: 'two even buzzes (something needs you)',
+  alert: 'three low buzzes (something failed)', long: 'one long buzz', hello: 'three rising notes' };
 
 function usage(code = 0) {
   console.log(`usage:
@@ -59,6 +64,12 @@ function usage(code = 0) {
   grokface wifi scan                                    list the 2.4 GHz networks the board can see
   grokface wifi forget                                  erase the saved network (over USB)
   grokface check                                        send a few faces and confirm each one stays on screen
+  grokface buzz [pattern]                               play a buzz pattern (default tap)
+      patterns: ${BUZZES.join(', ')}
+  grokface buzz test                                    play every pattern, one at a time, with a label
+  grokface buzz stop | tone [--hz 2700] [--ms 150]
+  grokface buzz volume <0-100> | haptic on|off          saved on the board
+  add --buzz <pattern> to any face to play it with the face
   --force closes a PlatformIO monitor that is holding the port without asking
 
 Over Wi-Fi (after wifi setup), add --host to any face command, or set it once:
@@ -186,6 +197,7 @@ function buildMessage(opts) {
     if (!EXITS.includes(opts.exit)) { console.error(`unknown exit "${opts.exit}"`); usage(1); }
     msg.exit = opts.exit;
   }
+  if (opts.buzz !== undefined) msg.buzz = buzzName(opts.buzz);
   return msg;
 }
 
@@ -483,6 +495,70 @@ function boardRequest(target, method, urlPath, obj, opts, timeoutMs = 6000) {
 const boardCmd = (target, msg, opts) => boardRequest(target, 'POST', '/cmd', msg, opts, cmdTimeout(msg) + 2000);
 const boardStatus = (target, opts, timeoutMs) => boardRequest(target, 'GET', '/status', undefined, opts, timeoutMs);
 
+// ------------------------------------------------------------------ buzz
+function buzzName(n) {
+  const b = BUZZ_ALIASES[n] || n;
+  if (!BUZZES.includes(b)) { console.error(`unknown buzz "${n || ''}". Use one of ${BUZZES.join(', ')}.`); process.exit(1); }
+  return b;
+}
+
+const NO_BUZZ = 'This firmware has no buzz command. Run ./grokface flash to update it to 0.3.2 or newer.';
+async function buzzSend(msg, opts) {
+  const r = await sendOnce(msg, opts);
+  if (!r.ok && r.err === 'unknown_cmd') { console.error(NO_BUZZ); process.exit(1); }
+  if (!r.ok) { console.error(`grokface: the board said ${r.err}`); process.exit(1); }
+  return r;
+}
+
+function printBuzzConfig(b) {
+  if (!b) return;
+  console.log(`Volume ${b.volume} of 100${b.volume === 0 ? ' (muted)' : ''}. Vibration motor ${b.haptic_hw ? (b.haptic ? 'fitted and on' : 'fitted, turned off') : 'not fitted'}.`);
+}
+
+async function buzz(opts) {
+  const sub = opts._[1] || 'tap';
+  if (sub === 'volume') {
+    const v = Number(opts._[2]);
+    if (!Number.isFinite(v) || v < 0 || v > 100) { console.error('usage: grokface buzz volume <0-100>   (0 mutes the buzzer)'); process.exit(1); }
+    const r = await buzzSend({ cmd: 'buzz_config', volume: Math.round(v) }, opts);
+    printBuzzConfig(r.buzz); return;
+  }
+  if (sub === 'haptic') {
+    const on = opts._[2];
+    if (on !== 'on' && on !== 'off') { console.error('usage: grokface buzz haptic on|off'); process.exit(1); }
+    const r = await buzzSend({ cmd: 'buzz_config', haptic: on === 'on' }, opts);
+    printBuzzConfig(r.buzz);
+    if (!r.buzz.haptic_hw) console.log('No motor is set up in the firmware, so this only takes effect once one is fitted (PIN_HAPTIC in firmware/include/board_pins.h).');
+    return;
+  }
+  if (sub === 'stop') { await buzzSend({ cmd: 'buzz', pattern: 'stop' }, opts); console.log('Stopped.'); return; }
+  if (sub === 'tone') {
+    const r = await buzzSend({ cmd: 'buzz', hz: Number(opts.hz) || 2700, ms: Number(opts.ms) || 150 }, opts);
+    console.log(JSON.stringify(r)); return;
+  }
+  if (sub === 'test') {
+    const gap = (Number(opts.delay) || 1.5) * 1000;
+    console.log('Buzz test. Listen (and feel, if a motor is fitted) for each pattern.\n');
+    let first = null;
+    for (const name of BUZZES) {
+      const r = await buzzSend({ cmd: 'buzz', pattern: name }, opts);
+      if (!first) first = r;
+      console.log(`${name.padEnd(7)} ${BUZZ_MEANING[name]}`);
+      await sleep((r.ms || 400) + gap);
+    }
+    await sendOnce({ state: 'waiting_on_you', text: 'Buzz test\nface and buzz together', buzz: 'double', ttl: 6 }, opts);
+    console.log(`face    waiting_on_you with a double buzz, sent as one message`);
+    await sleep(2500);
+    await sendOnce({ state: 'done', text: 'Buzz test done', buzz: 'chirp' }, opts);
+    console.log(`face    done with a chirp\n`);
+    printBuzzConfig(first && first.buzz);
+    console.log('Too loud or too soft? ./grokface buzz volume 30   (0 mutes it)');
+    return;
+  }
+  const r = await buzzSend({ cmd: 'buzz', pattern: buzzName(sub) }, opts);
+  console.log(JSON.stringify(r));
+}
+
 // ------------------------------------------------------------------ wifi subcommands
 function prompt(question) {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
@@ -741,6 +817,7 @@ async function demo(opts, steps) {
     if (cmd === 'tour') return await demo({ delay: 4, ...opts }, TOUR);
     if (cmd === 'wifi') return await wifi(opts);
     if (cmd === 'check') return await check(opts);
+    if (cmd === 'buzz') return await buzz(opts);
     if (cmd === 'list') {
       const { SerialPort } = serialLib();
       for (const p of await SerialPort.list()) console.log(p.path, p.vendorId || '', p.productId || '', p.manufacturer || '');

@@ -18,7 +18,7 @@ The board is a Waveshare ESP32-S3-LCD-1.69 (V2, no touch) with a 240x280 screen,
 ## Repo layout
 
 - `firmware/` PlatformIO project for the board
-- `host/` Node CLI and a small local HTTP bridge
+- `host/` Node CLI and a small local HTTP bridge, and `host/relay/` for Grok Bot activity and the MCP server
 - `case/` print files (`stl/`), renders (`previews/`) and build scripts (`scripts/`)
 - `docs/` firmware notes, the fit check results and the gallery GIFs in `docs/faces/`
 - `tools/sim/` desktop preview of the face drawing code
@@ -372,9 +372,29 @@ Newline-delimited JSON at 115200 over USB CDC. Over Wi-Fi, POST one of the same 
 {"cmd":"wifi_scan"}
 {"cmd":"wifi_set","ssid":"Home","pass":"...","host":"grokface","token":""}
 {"cmd":"wifi_forget"}
+{"cmd":"buzz","pattern":"double"}
+{"cmd":"buzz_config","volume":40}
+{"state":"done","text":"Shipped","buzz":"chirp"}
 ```
 
 States and aliases are in the table above. `motion` and `exit` are optional. Replies look like `{"ok":true,"ack":"working"}`. The board also sends event lines for button and motion input, and for Wi-Fi joining or dropping, over USB only. Over Wi-Fi, `GET /status` shows the last event. `wifi_set` and `wifi_forget` only work over USB. Full details are in `docs/firmware-notes.md`.
+
+## Buzzer
+
+The board has a small buzzer. Firmware 0.3.2 or newer can play patterns on it, on their own or together with a face.
+
+```bash
+./grokface buzz test              # plays every pattern with a label, then a face with a buzz
+./grokface buzz double            # tap, chirp, double, alert, long, hello
+./grokface done "Shipped" --buzz chirp
+./grokface buzz volume 30         # 0 mutes it, saved on the board
+```
+
+`chirp` means a task finished, `double` means something needs you and `alert` means something failed. The board has no vibration motor. The firmware supports one on a spare pin, and `docs/firmware-notes.md` lists the parts and wiring.
+
+## Grok Bot activity
+
+`host/relay/` turns your Grok Bot activity into faces and buzzes. It reads the Deskboard Bot status tile where your bots post when a job finishes, fails or needs you, with quiet hours and buzz limits. It can also run an MCP server so Grok Bot agents can set a face, post a status, buzz or read the face. Setup is in `host/relay/README.md`.
 
 ## Interactions
 
