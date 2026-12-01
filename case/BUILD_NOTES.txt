@@ -24,13 +24,15 @@ Where the button positions come from
 Firmware note: in the closed case USB is at the bottom, so the face needs LCD_ORIENTATION 0x68 (USB bottom) rather than 0xA8 (USB top).
 
 Files
-- Mac_Mini_grokface_s145_ugreen_buttons.stl   CHANGED. Body with two 3.9 mm guide holes through the top, a 6.0 mm pocket under the ceiling for each flange,
+- Mac_Mini_grokface_s145_ugreen_buttons.stl   CHANGED. Two 1.6 mm pilots for the plate screws in the front of the base (CCOS-9). Two 3.9 mm guide holes through the top, a 6.0 mm pocket under the ceiling for each flange,
                                               and a small collar that fills the right vent groove around the PWR hole.
 - Plunger_BOOT_s145_ugreen_buttons.stl        NEW. 3.6 mm stem, 5.6 mm flange, 7.76 mm long. Stands 1.0 mm proud of the case top when resting.
 - Plunger_PWR_s145_ugreen_buttons.stl         NEW. Same, 6.26 mm long. Rests 0.5 mm BELOW the case top, so you need a pen tip. Harder to hit by accident.
-- Front_Plate_grokface_plain_s145_ugreen.stl, Front_Plate_grokface_LED_s145_ugreen.stl, Carrier_grokface_169_s145_ugreen.stl
-                                              UNCHANGED, copied from the UGREEN set so this folder is complete. Print one plate.
-- preview_*.png, check_buttons_results.txt, check_ugreen_results.txt   section views and check output.
+- Front_Plate_grokface_plain_s145_ugreen.stl, Front_Plate_grokface_LED_s145_ugreen.stl
+                                              CHANGED (CCOS-9). Two M2 clearance holes through the lower leg, a flat seat for each head,
+                                              and a pad behind each hole that sits against the body. Print one plate.
+- Carrier_grokface_169_s145_ugreen.stl        UNCHANGED, copied from the UGREEN set so this folder is complete.
+- preview_*.png, check_buttons_results.txt, check_ugreen_results.txt, check_plate_screws_results.txt   section views and check output.
 
 Print settings
   Body, plate and carrier as before.
@@ -44,7 +46,9 @@ Assembly order (plungers go in from inside, so they go in first)
      The flange cannot pass the hole, so the plunger stays captive. Each should slide freely with no catching. Upside down they stay seated at their stop.
   2. Fit the adapter to the board, screw the board to the carrier, and plug in the cable as in the UGREEN README.
   3. With the body still upside down, slide the carrier in from the front. At the stop the plunger tips clear the PCB edge by 0.34 mm. Do not force it.
-  4. Fit the front plate and the M2 x 6 screw as before.
+     Fix the carrier with the M2 x 6 screw through the slot in the floor into the heat set insert in the carrier foot.
+  4. Hook the lower edge of the front plate around the front of the body, press it flat, and drive the two M2 x 8 plate screws
+     in from the front under the chin. They self tap, so stop when snug. See "Front plate screws" below.
   5. Turn the Mac upright. Each plunger drops onto its switch.
   6. Press BOOT with a finger. Press PWR with a pen tip.
 
@@ -59,3 +63,30 @@ Risks to check
   - The pocket leaves a 0.7 mm wall to the front face of the body. Use 4 walls so that wall prints solid.
   - The plunger guide is about 3 mm long. If a plunger sticks, sand the stem or open the hole to 4.0 mm with a drill.
   - Print the plungers first and test fit them in the printed body before you print the carrier and plate.
+
+Front plate screws (CCOS-9, 30 November 2026)
+  The problem. Nothing held the front plate on. The plate only hooks under the front of the body, so it can lift off forward.
+  The original whosdadog plate has no screw, pin or clip either, so the remix did not lose anything. The parts list in the
+  README called the M2 x 6 screw a front plate screw, but that screw fixes the carrier to the floor.
+  Scaling the original by 1.45 also opened its gaps. The plate back sits 0.49 mm in front of the body, the plate leg 0.57 mm
+  in front of the sloped base, and the plate shelf 0.67 mm under the body nose. With no fastener the plate rocked in those gaps.
+
+  The fix. Two M2 screws go in from the front under the chin, 14 mm left and right of the centre line, 4.5 mm above the desk.
+  Each one passes a 2.4 mm hole in the plate leg (0.2 mm clearance all round) and cuts its own thread in a 1.6 mm pilot, 9 mm
+  deep, in the solid base of the body. A 6 mm pad behind each hole fills the 0.57 mm leg gap, so tightening the screws pulls
+  the leg onto the pads and does not tilt the plate. A shallow flat seat gives the head a square face on the sloped leg.
+  The screw axes run front to back, so they print as round holes in the body and in the plate in the exported orientations,
+  and they add no supports. The plate needs the same supports it needed before.
+  Thread length in the body is 3.7 mm with M2 x 8 and 5.7 mm with M2 x 10. The heads sit under the chin and do not show from the front.
+  Tighten gently. Self tapped plastic threads strip if you crank them, and they survive many openings if you stop at snug.
+
+  Reprint. Only the plate has to be reprinted. An old body works if you drill a 1.6 mm pilot about 9 mm deep through each plate hole
+  with the new plate in place. A new body print has the pilots.
+
+  Opening the case. Take out the two plate screws and pull the plate forward. RST still needs the carrier out. Turn the Mac
+  upside down, take out the carrier screw and slide the carrier out of the front.
+
+  Checks (scripts/check_plate_screws.py, results in previews/check_plate_screws_results.txt). Both plates and the body are watertight.
+  No overlap between the plate and the body or carrier. The plate holes and body pilots share one axis, with 0.20 mm radial clearance
+  for the screw in the plate. The base is solid for 1.5 mm all round each pilot.
+  Previews are preview_section_plate_screws_s145_ugreen.png and preview_plate_screws_front_back_s145_ugreen.png.
