@@ -1,6 +1,8 @@
-# GrokkyMcGrokFace
+# Grokky McGrokface
 
-A Grok Bot status face that lives on an ESP32 watch screen inside a tiny 3D-printed Macintosh. A host program sends status over USB serial or Wi-Fi and the face reacts. It looks busy while work runs, worried when something needs you, and pleased when a task finishes. You can poke it, tap it and shake it too.
+Frank Zappa was wisely quoted saying "The computer can't tell you the emotional story. It can give you the exact mathematical design, but what's missing is the eyebrows". To solve for this, I've created Grokky McGrokface. 
+
+This project can be used to build a Grok Bot status face that lives on an ESP32 watch screen inside a tiny 3D-printed Macintosh. A host program sends status over USB serial or Wi-Fi and the face reacts. It looks busy while work runs, worried when something needs you, and pleased when a task finishes. You can poke it, tap it and shake it too.
 
 The board is a Waveshare ESP32-S3-LCD-1.69 (V2, no touch) with a 240x280 screen, run in landscape at 280x240. The case is a remix of whosdadog's Working Macintosh Mini.
 
