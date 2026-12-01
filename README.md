@@ -16,10 +16,10 @@ The board is a Waveshare ESP32-S3-LCD-1.69 (V2, no touch) with a 240x280 screen,
 
 - Waveshare ESP32-S3-LCD-1.69, the version without touch. Amazon listing (Waveshare brand, no touch, ESP32-S3R8, QMI8658 IMU) https://link.amazon/B06v1Vqt2 (affiliate link) and Waveshare's own page https://www.waveshare.com/esp32-s3-lcd-1.69.htm
 - UGREEN 90 degree USB-C adapter, 3 pack https://www.amazon.com/dp/B0FNCT8NS7
-
-The Amazon link for the display board above is an affiliate link. As an Amazon Associate I earn from qualifying purchases, at no extra cost to you.
 - A USB-C cable with a short plug boot. The boot must be no larger than 12 x 8 mm and 22 mm long, and the cord about 4 mm thick.
 - One M2 x 6 mm screw for the front plate, plus M2 screws for the board carrier
+
+The Amazon link for the display board above is an affiliate link. As an Amazon Associate I earn from qualifying purchases, at no extra cost to you.
 
 The Amazon listing does not say V2 anywhere. The board in this build is a V2 unit (QFN56, rev 0.2). Check the revision on yours, because pins can differ between board versions. The firmware pin map is in `firmware/include/board_pins.h`.
 
