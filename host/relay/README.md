@@ -58,6 +58,16 @@ The MCP server speaks streamable HTTP on `POST /mcp` and answers with plain JSON
 
 It listens on 127.0.0.1 by default. To let Grok Bot agents reach it, set `GROKKY_MCP_BIND` to the host's tailnet address and add the server to the bot as a custom MCP connector with the URL `http://<tailnet address>:8788/mcp` and the bearer token. Keep that address and the token out of this repo and out of chat.
 
+## Run it on a Raspberry Pi
+
+A Pi Zero 2 W next to the board makes a small kit that works on any Wi-Fi. The relay is standard library only, so the Pi needs no extra Python packages.
+
+1. Install Tailscale on the Pi and join it to your tailnet with `sudo tailscale up --hostname=grokky-hub`. Open the login link it prints.
+2. Put the repo at `~/GrokkyMcGrokFace`, then follow the service steps above. Settings go in `~/.config/grokface/relay.env`.
+3. The Pi does not host Deskboard, so point `GROKKY_DESKBOARD_URL` at the machine that does, using its tailnet address or its LAN address if Deskboard listens there. Keep that address in `relay.env`, never in git.
+4. Stop the relay on the old host before you start the one on the Pi, so the board never has two relays.
+5. For MCP, keep `GROKKY_MCP_BIND=127.0.0.1` and publish the port with `sudo tailscale serve --bg --https=443 http://127.0.0.1:8788`. Bots then use `https://<pi name>.<tailnet>.ts.net/mcp` with the bearer token. Run that command only after `GROKKY_MCP_TOKEN` is set.
+
 ## Try it
 
 ```bash
