@@ -28,7 +28,7 @@
 #include "web_page.h"
 #include "buzz_patterns.h"
 
-#define FW_VERSION "0.3.2"
+#define FW_VERSION "0.3.3"
 
 GFXcanvas16 *cv = nullptr;
 
@@ -37,6 +37,7 @@ enum Evt : uint8_t { EV_NONE, EV_TAP, EV_DOUBLE_TAP, EV_SHAKE };
 static QueueHandle_t evq = nullptr;
 static volatile uint8_t imuWho = 0;     // WHO_AM_I readback (expect 0x05)
 static volatile bool imuOk = false;
+static volatile uint32_t imuTries = 0;     // WHO_AM_I attempts so far, shown in ping
 static volatile uint32_t imuMuteUntil = 0;  // set while the buzzer or motor plays, so its own shaking is not read as a tap
 
 static bool imuWrite(uint8_t reg, uint8_t v) {
@@ -50,19 +51,51 @@ static bool imuRead(uint8_t reg, uint8_t *buf, size_t n) {
 }
 static void imuPush(Evt e) { uint8_t v = e; xQueueSend(evq, &v, 0); }
 
-static void imuTask(void *) {
-  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, 400000);
+// A reset in the middle of a sensor read (flashing does this, the old firmware reads at 500 Hz) can leave
+// the QMI8658 part way through a byte. Clock SCL until the sensor lets go of SDA, then send a STOP.
+static void i2cBusRecover() {
+  pinMode(PIN_I2C_SDA, INPUT_PULLUP);
+  pinMode(PIN_I2C_SCL, OUTPUT_OPEN_DRAIN);
+  digitalWrite(PIN_I2C_SCL, HIGH); delayMicroseconds(5);
+  for (int i = 0; i < 9; i++) {
+    digitalWrite(PIN_I2C_SCL, LOW); delayMicroseconds(5);
+    digitalWrite(PIN_I2C_SCL, HIGH); delayMicroseconds(5);
+  }
+  pinMode(PIN_I2C_SDA, OUTPUT_OPEN_DRAIN);
+  digitalWrite(PIN_I2C_SDA, LOW); delayMicroseconds(5);
+  digitalWrite(PIN_I2C_SDA, HIGH); delayMicroseconds(5);   // SDA rising while SCL is high = STOP
+  pinMode(PIN_I2C_SDA, INPUT); pinMode(PIN_I2C_SCL, INPUT);
+}
+
+static bool imuInit() {
   uint8_t who = 0;
   imuRead(0x00, &who, 1);
-  imuWho = who;
-  if (who == 0x05) {
-    imuWrite(0x02, 0x60);   // CTRL1: address auto-increment, big-endian off, sensor on
-    imuWrite(0x03, 0x14);   // CTRL2: accel +-4g (bits 6:4 = 001), ODR 500 Hz (0100)
-    imuWrite(0x08, 0x00);
-    imuWrite(0x08, 0x01);   // CTRL7: accel on, gyro off
-    imuOk = true;
+  if (who != 0x05) {                              // no answer: soft reset the sensor and ask again
+    imuWrite(0x60, 0xB0);
+    vTaskDelay(pdMS_TO_TICKS(20));
+    who = 0; imuRead(0x00, &who, 1);
   }
-  if (!imuOk) { vTaskDelete(nullptr); return; }
+  imuWho = who;
+  if (who != 0x05) return false;
+  imuWrite(0x02, 0x60);   // CTRL1: address auto-increment, big-endian off, sensor on
+  imuWrite(0x03, 0x14);   // CTRL2: accel +-4g (bits 6:4 = 001), ODR 500 Hz (0100)
+  imuWrite(0x08, 0x00);
+  imuWrite(0x08, 0x01);   // CTRL7: accel on, gyro off
+  return true;
+}
+
+static void imuTask(void *) {
+  // 0.3.2 and older read WHO_AM_I once and gave up for good when it failed, which happened after a flash.
+  // Now the bus is cleared first, and the sensor is asked again until it answers.
+  i2cBusRecover();
+  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, 400000);
+  for (uint32_t attempt = 1;; attempt++) {
+    imuTries = attempt;
+    if (imuInit()) break;
+    if (attempt % 5 == 0) { Wire.end(); i2cBusRecover(); Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, 400000); }
+    vTaskDelay(pdMS_TO_TICKS(attempt < 10 ? IMU_RETRY_FAST_MS : IMU_RETRY_SLOW_MS));
+  }
+  imuOk = true;
 
   float px = 0, py = 0, pz = 0; bool havePrev = false;
   uint32_t hits[16]; int nh = 0;          // hit times (ms) in the current window
@@ -333,6 +366,7 @@ static void replyStatus(const char *ackName) {
   d["uptime_s"] = millis() / 1000;
   d["imu"] = imuOk;
   d["imu_who"] = (int)imuWho;
+  d["imu_tries"] = (uint32_t)imuTries;
   d["v"] = FW_VERSION;
   buzzFill(d["buzz"].to<JsonObject>());
   wifiFill(d["wifi"].to<JsonObject>());
@@ -556,7 +590,7 @@ static void wifiLoop(uint32_t now) {
 // A small task plays patterns so step timing does not wait on frame drawing.
 // The onboard buzzer is passive: it needs a square wave, and the pin must end low.
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
-#define LEDC_ATTACH(pin, ch, hz, bits) ledcAttachChannel(pin, hz, bits, ch)
+#define LEDC_ATTACH(pin, ch, hz, bits) ledcAttach(pin, hz, bits)   // picks a free channel. The backlight already holds channel 0 here
 #define LEDC_FREQ(pin, ch, hz, bits)   ledcChangeFrequency(pin, hz, bits)
 #define LEDC_DUTY(pin, ch, d)          ledcWrite(pin, d)
 #else
@@ -564,7 +598,7 @@ static void wifiLoop(uint32_t now) {
 #define LEDC_FREQ(pin, ch, hz, bits)   ledcChangeFrequency(ch, hz, bits)
 #define LEDC_DUTY(pin, ch, d)          ledcWrite(ch, d)
 #endif
-#define BZ_CH 0              // own timer, away from the backlight that analogWrite puts on a high channel
+#define BZ_CH 0              // core 2 only. analogWrite puts the backlight on channel 7 there
 #define HAPTIC_CH 2
 #define BZ_MAX_STEPS 8
 struct BuzzReq { BuzzStep s[BZ_MAX_STEPS]; uint8_t n; };

@@ -273,3 +273,11 @@ A GPIO cannot power a motor. Use one of these.
 - Smallest. A 10 mm 3 V coin motor (for example Adafruit 1201), an AO3400 logic-level N-channel MOSFET, a 1N5819 or 1N4148 diode, a 100 ohm gate resistor and a 100K pull-down. Motor red to 3V3, motor black to the MOSFET drain, source to GND, gate to GPIO18 through 100 ohm with 100K from gate to GND, and the diode across the motor with its stripe on the 3V3 side.
 
 A coin motor draws about 60 to 90 mA. The 3V3 rail handles that, but use VBUS (5 V) with a 3 V rated driver module if the board browns out. Stick the motor to the inside of the case floor or side wall with foam tape. The case has no mount for it yet, so check the fit before printing changes.
+
+### 0.3.3 motion sensor after a flash
+
+After flashing 0.3.2 the board reported `"imu":false,"imu_who":255`, and taps and shakes did nothing. A plain reset of the same firmware brought the sensor back with `"imu_who":5`, so the buzzer code was not the cause. The firmware read the QMI8658 WHO_AM_I register once at boot and stopped the motion task for good if that one read failed. Flashing resets the chip while the old firmware is reading the sensor 500 times a second, and the sensor can be left part way through a byte.
+
+0.3.3 clocks the I2C bus free and sends a STOP before starting, soft resets the sensor (register 0x60, value 0xB0) when it does not answer, and keeps asking every 200 ms for ten tries and then every 5 s. `ping` reports `imu_tries`, which is 1 on a normal boot.
+
+The same release lets Arduino core 3 and newer pick a free LEDC channel for the buzzer. On those cores the backlight already holds channel 0, and 0.3.2 put the buzzer on the same channel. The Mac builds with core 2, where the backlight sits on channel 7, so that board was not affected.

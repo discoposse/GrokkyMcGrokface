@@ -30,6 +30,8 @@ static const int BRIGHTNESS_STEPS[] = {255, 170, 90, 35};
 #define IMU_SHAKE_JERK_G    0.9f                  // shake hits must also be this strong (a firm shake, not a tap)
 #define IMU_COOLDOWN_MS     1500                  // quiet period after a shake
 #define IMU_BOOT_IGNORE_MS  1500                  // ignore the IMU right after boot
+#define IMU_RETRY_FAST_MS   200                   // if the sensor does not answer, ask again this often for the first ten tries
+#define IMU_RETRY_SLOW_MS   5000                  // then this often, forever
 
 // ---- Short reactions ----
 #define POKE_S   0.8f
