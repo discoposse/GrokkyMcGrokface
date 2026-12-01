@@ -1,0 +1,19 @@
+watertight {'body': True, 'plain': True, 'led': True, 'car': True}
+[plain] overlap with body 0.0000 mm3, carrier 0.0000 mm3
+[LED] overlap with body 0.0000 mm3, carrier 0.0000 mm3
+[plain] screw x=34.34: plate hole radial clearance 0.20 mm, axis clear of plate: True
+[LED] screw x=34.34: plate hole radial clearance 0.20 mm, axis clear of plate: True
+  body pilot radius 0.80 (dia 1.60), depth 9.0; thread engagement M2x8 3.7 mm, M2x10 5.7 mm
+  leg to body gap 0.57 mm, closed by a pad of the same height at each screw
+  solid 1.5 mm wall around pilot: 86.8% filled
+[plain] screw x=62.35: plate hole radial clearance 0.20 mm, axis clear of plate: True
+[LED] screw x=62.35: plate hole radial clearance 0.20 mm, axis clear of plate: True
+  body pilot radius 0.80 (dia 1.60), depth 9.0; thread engagement M2x8 3.7 mm, M2x10 5.7 mm
+  leg to body gap 0.57 mm, closed by a pad of the same height at each screw
+  solid 1.5 mm wall around pilot: 86.8% filled
+face gap at x=30 z=60: plate back -18.25, body front -17.76, gap 0.49
+face gap at x=48.34 z=62: plate back -18.25, body front -17.76, gap 0.49
+face gap at x=70 z=40: plate back -18.25, body front -17.76, gap 0.49
+LCD glass front y -18.20 vs plate back -18.20 (gap 0.05 design 0.05)
+shelf to body nose gap at x=34.34 y=-15: shelf top 12.70, nose underside 13.37, gap 0.67
+shelf to body nose gap at x=62.35 y=-15: shelf top 12.69, nose underside 58.69, gap 45.99

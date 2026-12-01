@@ -36,6 +36,15 @@ OM_POCKET_D  = 8.0    # pocket depth into the back wall -> boots up to ~22 mm fi
 OM_MAX_L     = 22.0   # longest boot the layout is checked against
 CORD_SLOT    = 4.4    # cord slot width (cord dia + ~0.4)
 FOOT_KEEP    = 2.0    # min carrier foot left under the boot relief
+# front plate screws: two M2 screws go in from the front under the chin, through the plate's
+# lower leg and into the solid base of the body. Hidden under the chin, no supports needed.
+PS_DX        = 9.66   # x offset from the centre line at 1:1 (14.0 mm at s145)
+PS_Z         = 3.1    # screw axis height at 1:1 (4.5 mm at s145), below the shelf, in solid base
+PS_CLR_D     = 2.4    # clearance hole in the plate (M2, 0.2 per side)
+PS_PILOT_D   = 1.6    # pilot in the body, M2 self taps into PLA or PETG
+PS_PILOT_L   = 9.0    # pilot depth into the body (M2 x 8 or M2 x 10 screw)
+PS_PAD_D     = 6.0    # pad on the leg back that closes the leg to body gap at each screw
+PS_SPOT_D    = 4.6    # flat seat for the screw head on the slanted leg front
 USBC_B = dict(by=-1.767, bz=-2.91, face_bx=-14.86, pcb_bx=-15.04)  # board-frame, from Waveshare STEP
 import os; os.makedirs(OUT, exist_ok=True)
 def B(x0,x1,y0,y1,z0,z1):
@@ -196,6 +205,26 @@ if UGREEN:
            Cy(ax_x, a_zc, a_y1+OM_MAX_L, body.bounds[1][1]+6, 4.0))
     om.export(f"{OUT}/cable_boot_ref_asm.stl")
 
+# --- 4. front plate screws (CCOS-9). The original design has no plate fastener: the plate only hooks
+# under the body nose and falls forward. Two horizontal M2 screws fix the leg to the body base.
+def ray_y(m,x,z):
+    loc,_,_ = m.ray.intersects_location([[x,-100,z]],[[0,1,0]])
+    return np.sort(loc[:,1])
+ps=[]
+for sx in (-1,1):
+    px, pz = x0 + sx*PS_DX*S, PS_Z*S
+    hits = ray_y(platePlain,px,pz); leg_f, leg_b = hits[0], hits[1]
+    body_f = ray_y(body,px,pz)[0]
+    seat_y = max(ray_y(platePlain,px,pz-PS_SPOT_D/2)[0], ray_y(platePlain,px,pz+PS_SPOT_D/2)[0])
+    pad  = D(Cy(px,pz,leg_b-1.0,body_f+1.0,PS_PAD_D), body)          # fills the gap exactly to the body face
+    hole = Cy(px,pz,leg_f-5,body_f+0.5,PS_CLR_D)
+    spot = Cy(px,pz,leg_f-5,seat_y,PS_SPOT_D)
+    newLED  = D(U(newLED,pad),hole,spot); newPlain = D(U(newPlain,pad),hole,spot)
+    pilot = U(Cy(px,pz,body_f-1,body_f+PS_PILOT_L,PS_PILOT_D), Cy(px,pz,body_f-1,body_f+0.4,2.2))  # 0.3 lead-in
+    body = D(body, pilot)
+    ps.append(dict(x=px,z=pz,leg_front=leg_f,leg_back=leg_b,body_face=body_f,gap=body_f-leg_b,
+                   seat_y=seat_y,leg_under_head=body_f-seat_y,pilot_end=body_f+PS_PILOT_L))
+
 
 # --- BOOT / PWR plungers through the ceiling (board side buttons face world +Z in the landscape mount) ---
 btn={}
@@ -268,7 +297,7 @@ info=dict(S=S, zc=zc, x0=x0, ty=ty, standoff_y=standoff_y, car_y=[car_y0,car_y1]
           plate_bounds=newPlain.bounds.tolist(), car_ext=car.extents.tolist(), mod_x=[mod_xmin,mod_xmax], mod_z=[mod_zmin,mod_zmax],
           cav=[cav_x0,cav_x1,floor_z,ceil_z], relief_x1=relief_x1, wall_outer_x1=50.08*S, board_yback=board_yback,
           below_board=mod_zmin-floor_z, watertight={n:m.is_watertight for n,m in [("body",body),("plain",newPlain),("led",newLED),("car",car)]})
-info['ugreen']=ug; info['buttons']=btn
+info['ugreen']=ug; info['buttons']=btn; info['plate_screws']=ps
 json.dump(info,open(f"{OUT}/info.json","w"),indent=1); print(json.dumps(info,indent=1))
 # --- print-oriented copies (same orientation as the s145 release) ---
 os.makedirs(f"{OUT}/print", exist_ok=True)

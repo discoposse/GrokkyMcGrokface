@@ -19,7 +19,8 @@ The board is a Waveshare ESP32-S3-LCD-1.69 (V2, no touch) with a 240x280 screen,
 - Waveshare ESP32-S3-LCD-1.69, the version without touch. Amazon listing (Waveshare brand, no touch, ESP32-S3R8, QMI8658 IMU) https://link.amazon/B06v1Vqt2 (affiliate link) and Waveshare's own page https://www.waveshare.com/esp32-s3-lcd-1.69.htm
 - UGREEN 90 degree USB-C adapter, 3 pack https://link.amazon/B0dacsdOi (affiliate link)
 - A USB-C cable with a short plug boot. The boot must be no larger than 12 x 8 mm and 22 mm long, and the cord about 4 mm thick.
-- One M2 x 6 mm screw for the front plate, plus M2 screws for the board carrier
+- Two M2 x 8 mm screws for the front plate. M2 x 10 grips better if you have them.
+- One M2 x 6 mm screw and one M2 heat set insert (3 x 3.5 mm) that hold the carrier to the floor, plus M2 screws that hold the board to the carrier
 
 The Amazon links for the display board and the USB-C adapter above are affiliate links. As an Amazon Associate I earn from qualifying purchases, at no extra cost to you.
 
@@ -224,6 +225,8 @@ Files are in `case/stl/`. Print these.
 - `Front_Plate_grokface_plain_s145_ugreen.stl`, or the `_LED_` version for a light slot
 - `Carrier_grokface_169_s145_ugreen.stl`
 
+The plate and body changed on 30 November 2026 so the plate screws to the body. If you printed the case before that, reprint the front plate. You can keep your old body. Fit the new plate and drill a 1.6 mm pilot about 9 mm deep into the body through each of its two screw holes. A new body print has the pilots already.
+
 Settings
 
 - Body with 4 walls, because the wall by the plungers is thin
@@ -237,9 +240,12 @@ The UGREEN cradle was sized from the product listing, not from a measured part. 
 1. Turn the body upside down.
 2. Push each plunger in from inside, stem first, until the flange seats.
 3. Fit the adapter to the board, screw the board to the carrier and plug in the cable.
-4. With the body still upside down, slide the carrier in from the front. Do not force it.
-5. Fit the front plate and the M2 x 6 screw.
-6. Turn the Mac upright. Each plunger drops onto its switch.
+4. With the body still upside down, slide the carrier in from the front. Do not force it. Fix it with the M2 x 6 screw through the slot in the floor.
+5. Hook the lower edge of the front plate around the front of the body and press the plate flat.
+6. Drive the two M2 x 8 screws in from the front, under the chin, through the plate and into the body. Stop when they feel snug, because they cut their own thread in the plastic.
+7. Turn the Mac upright. Each plunger drops onto its switch.
+
+To open the case, take out the two plate screws and pull the plate forward.
 
 More detail is in `case/BUILD_NOTES.txt`.
 
@@ -249,7 +255,7 @@ Verified on a real board, facing the Mac from the front.
 
 - PWR is on the right. Its plunger sits just below the case top, so use a pen tip.
 - BOOT is in the middle. Its plunger stands 1 mm proud, so use a finger.
-- RST is on the left. It is sealed inside with no plunger.
+- RST is on the left. It is sealed inside with no plunger. To reach it, take off the front plate, take out the carrier screw and slide the carrier out.
 
 ## Flashing by hand
 
