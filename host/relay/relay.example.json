@@ -14,7 +14,11 @@
   "ignore_sources": [],
   "silent_sources": [],
   "rules": [
-    {"match": "roundup posted", "class": "done", "source": "Scout"}
+    {
+      "match": "roundup posted",
+      "class": "done",
+      "source": "Scout"
+    }
   ],
   "mcp": {
     "enabled": false,
@@ -22,5 +26,17 @@
     "port": 8788,
     "post_status_via_deskboard": true,
     "allow_unthrottled_buzz": false
+  },
+  "status_board": {
+    "enabled": false,
+    "rotate_seconds": 9,
+    "done_minutes": 5,
+    "working_minutes": 10,
+    "error_max_minutes": 60,
+    "name_max": 10,
+    "names": {},
+    "dim_at_night": true,
+    "day_brightness": 255,
+    "night_brightness": 35
   }
 }

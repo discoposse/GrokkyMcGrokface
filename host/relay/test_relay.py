@@ -227,6 +227,138 @@ class McpTools(unittest.TestCase):
         self.assertEqual(self.m.rpc({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "x"}})["error"]["code"], -32602)
 
 
+class StatusBoardMode(unittest.TestCase):
+    def make(self, **over):
+        self.t = [10000.0]
+        c = cfg(quiet_hours="", min_buzz_gap_seconds=0)
+        c["status_board"] = dict(c["status_board"], enabled=True, **over)
+        self.b, self.d = FakeBoard(), FakeDesk()
+        self.r = gr.Relay(c, self.b, self.d, clock=lambda: self.t[0])
+        return self.r.sb
+
+    def faces(self): return [m for m in self.b.sent if "state" in m]
+    def last(self): return self.faces()[-1]
+    def mcp(self, name, args):
+        return gr.Mcp(self.r).rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}})["result"]
+
+    def test_off_by_default(self):
+        self.assertIsNone(gr.Relay(cfg(), FakeBoard(), FakeDesk()).sb)
+
+    def test_priority_name_line_and_buzz(self):
+        sb = self.make()
+        sb.update("Christie", "Junk archive done", "done")
+        self.assertEqual(self.last(), {"state": "done", "text": "Christie\nJunk archive done", "ttl": 600, "buzz": "chirp"})
+        sb.update("RackN", "Slack DM needs a look", "needs_you")
+        self.assertEqual(self.last()["state"], "waiting_on_you"); self.assertEqual(self.last()["buzz"], "double")
+        self.assertTrue(self.last()["text"].startswith("RackN\n"))
+        n = len(self.faces())
+        sb.update("Scout", "Roundup posted", "done")          # lower tier: screen and speaker stay put
+        self.assertEqual(len(self.faces()), n)
+
+    def test_rotation_within_a_tier(self):
+        sb = self.make(rotate_seconds=9)
+        sb.update("Christie", "A done", "done"); sb.update("Scout", "B done", "done")
+        first = self.last()["text"]
+        self.t[0] += 9; sb.tick(NOON); second = self.last()["text"]
+        self.t[0] += 9; sb.tick(NOON); third = self.last()["text"]
+        self.assertNotEqual(first, second); self.assertEqual(first, third)
+        self.t[0] += 3; n = len(self.faces()); sb.tick(NOON)
+        self.assertEqual(len(self.faces()), n)                     # nothing resent between turns
+
+    def test_buzz_only_moving_up(self):
+        sb = self.make()
+        sb.update("A", "Report done", "done"); sb.update("A", "Second report done", "done")
+        self.assertEqual([m.get("buzz") for m in self.faces()], ["chirp", None])
+        sb.update("A", "Backup failed", "error")
+        self.assertEqual(self.last()["buzz"], "alert")
+
+    def test_tap_acks_needs_you_then_summary(self):
+        sb = self.make()
+        sb.tick(NOON)                                               # learns there is no old tap
+        sb.update("Christie", "Need your OK on the reply", "needs_you")
+        self.b.st.update(uptime_s=200, last_event="tap", last_event_age_s=1)
+        self.t[0] += 2; sb.tick(NOON)
+        self.assertEqual(self.last()["text"], "Christie\nGot it")
+        self.t[0] += 5; sb.tick(NOON)
+        self.assertEqual(self.last()["state"], "idle")
+        self.assertTrue(self.last()["text"].startswith("1 bot quiet\nlast Christie "))
+        n = len(self.faces()); self.t[0] += 2; sb.tick(NOON)
+        self.assertEqual(len(self.faces()), n)                     # the same tap is not counted twice
+
+    def test_old_tap_at_start_is_ignored(self):
+        sb = self.make()
+        self.b.st.update(uptime_s=200, last_event="tap", last_event_age_s=50)
+        sb.update("Infra", "NAS backup failed", "error")
+        sb.tick(NOON); self.t[0] += 2; sb.tick(NOON)
+        self.assertEqual(self.last()["state"], "error")
+
+    def test_error_holds_then_expires(self):
+        sb = self.make()
+        sb.update("Infra", "NAS backup failed", "error")
+        self.t[0] += 59 * 60; sb.tick(NOON); self.assertEqual(self.last()["state"], "error")
+        self.t[0] += 2 * 60; sb.tick(NOON); self.assertEqual(self.last()["state"], "idle")
+
+    def test_working_and_done_expire_to_summary(self):
+        sb = self.make()
+        sb.update("A", "Drafting the brief", "working")
+        self.t[0] += 9 * 60; sb.tick(NOON); self.assertEqual(self.last()["state"], "working")
+        self.t[0] += 2 * 60; sb.tick(NOON); self.assertEqual(self.last()["state"], "idle")
+        sb.update("B", "Report done", "done")
+        self.t[0] += 4 * 60; sb.tick(NOON); self.assertEqual(self.last()["state"], "done")
+        self.t[0] += 2 * 60; sb.tick(NOON)
+        self.assertEqual(self.last()["state"], "idle"); self.assertTrue(self.last()["text"].startswith("2 bots quiet\nlast B "))
+
+    def test_heartbeat_keeps_needs_you(self):
+        sb = self.make()
+        sb.update("Christie", "Need your OK", "needs_you")
+        sb.update("Christie", "Board check, no card moves", "quiet")
+        self.assertEqual(self.last()["state"], "waiting_on_you")
+        sb.update("Christie", "Reply sent", "done")                # a real post from the same bot replaces it
+        self.assertEqual(self.last()["state"], "done")
+
+    def test_mcp_set_face_cannot_clobber(self):
+        sb = self.make()
+        sb.update("RackN", "Slack DM needs a look", "needs_you")
+        out = self.mcp("set_face", {"state": "excited", "text": "Hi", "source": "Janus", "buzz": "hello"})
+        self.assertFalse(out["isError"])
+        self.assertEqual(self.last()["state"], "waiting_on_you")
+        bots = {x["name"]: x["tier"] for x in self.mcp("get_state", {})["structuredContent"]["status_board"]["bots"]}
+        self.assertEqual(bots, {"RackN": "needs_you", "Janus": "done"})
+
+    def test_mcp_set_face_shows_when_on_top(self):
+        self.make()
+        self.mcp("set_face", {"state": "working", "text": "Indexing", "progress": 40, "source": "Janus"})
+        self.assertEqual(self.last(), {"state": "working", "text": "Janus\nIndexing", "ttl": 600, "progress": 40})
+
+    def test_tile_lines_all_land(self):
+        sb = self.make()
+        self.d.list = ["8:00 AM  Old  old line"]; self.r.poll_once()
+        self.d.list[:0] = ["9:02 AM  Scout  Roundup posted", "9:01 AM  Infra  Backup failed"]; self.r.poll_once()
+        self.assertEqual(self.last()["state"], "error")
+        stamps = {x["name"]: x["stamp"] for x in sb.snapshot()["bots"]}
+        self.assertEqual(stamps, {"Scout": "9:02 AM", "Infra": "9:01 AM"})
+
+    def test_short_names_and_night_dim(self):
+        sb = self.make(names={"Research Assistant": "Research"})
+        sb.update("Very Long Bot Name", "Done", "done")
+        self.assertTrue(self.last()["text"].startswith("Very Long\n"))
+        sb.update("Research Assistant", "Sent", "done")
+        self.assertTrue(self.last()["text"].startswith("Research\n"))
+        self.r.cfg["quiet_hours"] = "22:00-08:00"
+        sb.tick(NIGHT); sb.tick(NOON)
+        lights = [m["value"] for m in self.b.sent if m.get("cmd") == "brightness"]
+        self.assertEqual(lights, [35, 255])
+
+    def test_wider_rules(self):
+        c = cfg()
+        cases = {"Inbox watch: Slack DM needs a look": "needs_you", "Please review the draft": "needs_you",
+                 "Awaiting your reply on pricing": "needs_you", "Starting nightly backup": "working",
+                 "Deploy underway": "working", "Upload rejected by server": "error", "Build aborted": "error",
+                 "Backup failed": "error", "Meetings refresh done, no changes": "quiet"}
+        for text, want in cases.items():
+            self.assertEqual(gr.classify("X", text, c), want, text)
+
+
 def free_port():
     s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
 

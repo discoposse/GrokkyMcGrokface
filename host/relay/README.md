@@ -22,9 +22,9 @@ If the board is plugged into a computer by USB instead, run `./grokface serve` t
 
 | Line looks like | Face | Buzz |
 | --- | --- | --- |
-| needs you, your OK, approve, ready for review, blocked | `waiting_on_you` | `double` |
-| failed, error, declined, offline, timed out | `error` | `alert` |
-| starting, running, drafting, in progress | `working` | none |
+| needs you, needs a look, please review, awaiting your reply, your OK, approve, ready for review, blocked | `waiting_on_you` | `double` |
+| failed, error, declined, offline, timed out, rejected, aborted, unreachable | `error` | `alert` |
+| starting, running, drafting, in progress, underway, processing, building, deploying | `working` | none |
 | nothing new, no changes, in sync, no card moves | face left alone so it can sleep | none |
 | anything else (bots post when a job finishes) | `done` | `chirp` |
 
@@ -37,6 +37,30 @@ Add your own rules in the config file. They are checked before the built-in ones
 ```
 
 `ignore_sources` hides a bot completely. `silent_sources` shows its lines without buzzing.
+
+## Status board mode
+
+With `"status_board": {"enabled": true}` in `relay.json`, the relay keeps the latest status of every bot and the face becomes a live board for all of them, instead of showing one line at a time.
+
+| Status | Face | Buzz | On screen until |
+| --- | --- | --- | --- |
+| needs you | `waiting_on_you` | `double` | a tap on the case, or the same bot posts something new |
+| error | `error` | `alert` | a tap, or 60 minutes |
+| working | `working`, with a progress bar if one was sent | none | 10 minutes with no update |
+| done | `done` | `chirp` | 5 minutes |
+| nothing active | `idle` with a summary such as `3 bots quiet` / `last Christie 9:26 AM` | none | the face falls asleep after 20 minutes |
+
+- The most urgent status wins: needs you, then error, then working, then done. Bots in the same tier take turns every 9 seconds.
+- Line 1 is the bot name, cut to 10 characters. `names` maps a long name to a short one, for example `{"Research Assistant": "Research"}`.
+- A bot buzzes only when it moves up a tier that is on screen, and quiet hours and the buzz limits still apply. A second done from the same bot does not chirp again.
+- A tap on a needs-you or error face shows "Got it" and clears it. A tap on the idle face brings the summary back.
+- A "nothing new" line from a bot never clears its own needs-you or error face.
+- During quiet hours the relay turns the backlight down with the board's `brightness` command and turns it back up in the morning.
+- Every new line on the Deskboard tile lands in the table, not only the newest. MCP `set_face` goes through the same table, so one bot cannot cover another bot's needs-you face. Pass `source` with your short bot name. Without it the name is `Bot`. `idle` or `sleeping` from a bot clears that bot.
+- `get_state` adds `status_board`, the table as the relay sees it.
+- `show_quiet`, `default_face_ttl` and `remind_minutes` do nothing in this mode.
+
+Turn it off by setting `enabled` to false and restarting the service.
 
 ## Buzz limits
 
