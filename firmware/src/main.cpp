@@ -28,7 +28,11 @@
 #include "web_page.h"
 #include "buzz_patterns.h"
 
+#ifdef GROKFACE_BEEP_DIAG
+#define FW_VERSION "0.3.3-diag"
+#else
 #define FW_VERSION "0.3.3"
+#endif
 
 GFXcanvas16 *cv = nullptr;
 
@@ -335,6 +339,9 @@ static void checkTimeouts(uint32_t now) {
 
 // ------------------------------------------------------------------ serial
 // Replies go to USB, or into a string when the command came in over Wi-Fi.
+#ifdef GROKFACE_BEEP_DIAG
+static bool diagPending = false;               // set by {"cmd":"beep_diag"}, run from loop()
+#endif
 static String *replyCapture = nullptr;
 static bool fromNet = false;
 static void reply(JsonDocument &d) {
@@ -386,6 +393,9 @@ static void handleLine(char *line) {
       blActive = constrain((int)(doc["value"] | 255), 0, 255);
       replyStatus("brightness"); return;
     }
+#ifdef GROKFACE_BEEP_DIAG
+    if (!strcmp(cmd, "beep_diag")) { diagPending = true; JsonDocument d; d["ok"] = true; d["ack"] = "beep_diag"; d["note"] = "runs in about 9 s"; reply(d); return; }
+#endif
     if (wifiCommand(cmd, doc)) return;
     if (buzzCommand(cmd, doc)) return;
     replyErr("unknown_cmd"); return;
@@ -698,6 +708,73 @@ static bool buzzCommand(const char *cmd, JsonDocument &doc) {
   return false;
 }
 
+#ifdef GROKFACE_BEEP_DIAG
+// ---- Buzzer diagnostic (build env "diag"). Plays five labelled phases on GPIO42 so you can tell which one is audible.
+//   1 bit-bang 2.7 kHz   2 bit-bang 4 kHz   3 LEDC 2.7 kHz   4 LEDC 4 kHz   5 one DC click
+static void diagScreen(const char *big, const char *l2, const char *l3) {
+  cv->fillScreen(0x0000);
+  cv->setFont(nullptr); cv->setTextColor(0xFFFF); cv->setTextWrap(false);
+  cv->setTextSize(5); cv->setCursor(10, 30); cv->print(big);
+  cv->setTextSize(3); cv->setCursor(10, 100); cv->print(l2);
+  cv->setTextSize(2); cv->setCursor(10, 150); cv->print(l3);
+  lcd_push_frame();
+  analogWrite(PIN_LCD_BL, 255);
+}
+static void diagBitbang(uint32_t hz, uint32_t ms) {
+  ledcDetachPin(PIN_BUZZER);
+  pinMode(PIN_BUZZER, OUTPUT); digitalWrite(PIN_BUZZER, LOW);
+  const uint32_t half = 500000UL / hz;
+  uint32_t t0 = millis(), next = micros(); bool lvl = false;
+  while (millis() - t0 < ms) {
+    lvl = !lvl; digitalWrite(PIN_BUZZER, lvl ? HIGH : LOW);
+    next += half; while ((int32_t)(micros() - next) < 0) {}
+  }
+  digitalWrite(PIN_BUZZER, LOW);
+}
+static void diagLedc(uint32_t hz, uint32_t ms) {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcAttach(PIN_BUZZER, hz, 10); ledcWrite(PIN_BUZZER, 512); delay(ms); ledcWrite(PIN_BUZZER, 0);
+#else
+  ledcSetup(0, hz, 10); ledcAttachPin(PIN_BUZZER, 0); ledcWrite(0, 512); delay(ms); ledcWrite(0, 0);
+#endif
+}
+static void diagClick() {
+  ledcDetachPin(PIN_BUZZER);
+  pinMode(PIN_BUZZER, OUTPUT); digitalWrite(PIN_BUZZER, HIGH); delay(300); digitalWrite(PIN_BUZZER, LOW);
+}
+static void runBeepDiag(bool atBoot) {
+  imuMuteUntil = millis() + 22000;
+  Serial.printf("{\"diag\":\"start\",\"v\":\"%s\",\"boot\":%s,\"t_ms\":%lu}\n", FW_VERSION, atBoot ? "true" : "false", (unsigned long)millis());
+  diagScreen("BEEP TEST", "starting", "listen for 5 beeps");
+  delay(2500);
+  struct Ph { const char *l1, *l2, *kind; uint32_t hz; };
+  static const Ph ph[] = {
+    {"BEEP 1", "bitbang 2.7k", "bitbang", 2700}, {"BEEP 2", "bitbang 4k", "bitbang", 4000},
+    {"BEEP 3", "LEDC 2.7k", "ledc", 2700},       {"BEEP 4", "LEDC 4k", "ledc", 4000},
+    {"BEEP 5", "DC click", "click", 0},
+  };
+  for (int i = 0; i < 5; i++) {
+    diagScreen(ph[i].l1, ph[i].l2, "now");
+    Serial.printf("{\"diag\":\"phase\",\"n\":%d,\"label\":\"%s %s\",\"kind\":\"%s\",\"hz\":%lu,\"t_ms\":%lu}\n", i + 1, ph[i].l1, ph[i].l2, ph[i].kind, (unsigned long)ph[i].hz, (unsigned long)millis());
+    if (ph[i].kind[0] == 'b') diagBitbang(ph[i].hz, 1000);
+    else if (ph[i].kind[0] == 'l') diagLedc(ph[i].hz, 1000);
+    else diagClick();
+    Serial.printf("{\"diag\":\"phase_done\",\"n\":%d,\"t_ms\":%lu}\n", i + 1, (unsigned long)millis());
+    diagScreen(ph[i].l1, ph[i].l2, "done");
+    delay(700);
+  }
+  // hand the pin back to the normal buzzer path
+#if ESP_ARDUINO_VERSION_MAJOR < 3
+  ledcSetup(0, 2700, 10); ledcAttachPin(PIN_BUZZER, 0); ledcWrite(0, 0);
+#endif
+  diagScreen("DIAG DONE", "normal mode", "");
+  delay(1200);
+  Serial.printf("{\"diag\":\"end\",\"t_ms\":%lu}\n", (unsigned long)millis());
+  blCur = 255;
+  setState(ST_IDLE, nullptr, -1, 0);
+}
+#endif
+
 // ---- USB / Wi-Fi commands
 static void replyWifi(const char *ack) {
   JsonDocument d; d["ok"] = true; d["ack"] = ack; wifiFill(d["wifi"].to<JsonObject>()); reply(d);
@@ -886,6 +963,10 @@ void setup() {
   delay(200);
   delay(300);
   Serial.printf("{\"hello\":\"grokface\",\"v\":\"%s\",\"w\":%d,\"h\":%d,\"imu\":%s,\"imu_who\":%d}\n", FW_VERSION, LCD_W, LCD_H, imuOk ? "true" : "false", (int)imuWho);
+#ifdef GROKFACE_BEEP_DIAG
+  delay(2500);                                   // give a serial monitor time to attach after reset
+  runBeepDiag(true);                             // before Wi-Fi so nothing else is running
+#endif
   wifiLoadPrefs();
   wifiStart(true);                               // does nothing until a network is saved
 }
@@ -931,6 +1012,9 @@ void loop() {
   // A stale `now` here sent every face that came in over Wi-Fi straight back to idle.
   pollSerial();
   wifiLoop(millis());
+#ifdef GROKFACE_BEEP_DIAG
+  if (diagPending) { diagPending = false; runBeepDiag(false); }
+#endif
   uint32_t now = millis();
   pollInputs(now);
   checkTimeouts(now);
