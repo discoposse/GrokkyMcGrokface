@@ -106,7 +106,7 @@ class RelayFlow(unittest.TestCase):
         r.poll_once(); self.assertEqual(b.sent, [])
         d.list.insert(0, "9:00 AM  Christie  Need your OK on the draft reply")
         r.poll_once()
-        self.assertEqual(b.sent[-1], {"state": "waiting_on_you", "text": "Christie\nNeed your OK on the draft reply", "buzz": "double"})
+        self.assertEqual(b.sent[-1], {"state": "waiting_on_you", "text": "Christie\nNeed your OK on the draft reply", "buzz": "double"})  # long firmware hold, no default ttl
 
     def test_quiet_lines_leave_face_alone(self):
         r, b, d = self.make()
@@ -126,8 +126,8 @@ class RelayFlow(unittest.TestCase):
         r.poll_once()
         d.list.insert(0, "9:00 AM  A  Report done"); r.poll_once()
         d.list.insert(0, "9:00 AM  B  Other report done"); r.poll_once()
-        self.assertEqual(b.sent[0].get("buzz"), "chirp")
-        self.assertNotIn("buzz", b.sent[1]); self.assertEqual(b.sent[1]["state"], "done")
+        self.assertEqual(b.sent[0].get("buzz"), "chirp"); self.assertEqual(b.sent[0].get("ttl"), 120)
+        self.assertNotIn("buzz", b.sent[1]); self.assertEqual(b.sent[1]["state"], "done"); self.assertEqual(b.sent[1].get("ttl"), 120)
 
     def test_night_is_silent(self):
         r, b, d = self.make()
@@ -190,7 +190,13 @@ class McpTools(unittest.TestCase):
     def test_set_face(self):
         out = self.call("set_face", {"state": "excited", "text": "Hi", "buzz": "hello"})
         self.assertFalse(out["isError"])
-        self.assertEqual(self.b.sent[-1], {"state": "excited", "text": "Hi", "buzz": "hello"})
+        self.assertEqual(self.b.sent[-1], {"state": "excited", "text": "Hi", "buzz": "hello", "ttl": 120})
+        out = self.call("set_face", {"state": "done", "text": "Stay", "ttl": 30})
+        self.assertFalse(out["isError"])
+        self.assertEqual(self.b.sent[-1], {"state": "done", "text": "Stay", "ttl": 30})
+        out = self.call("set_face", {"state": "working", "text": "On it"})
+        self.assertFalse(out["isError"])
+        self.assertEqual(self.b.sent[-1], {"state": "working", "text": "On it"})
         self.assertTrue(self.call("set_face", {"state": "bogus"})["isError"])
 
     def test_post_status_goes_through_deskboard_then_poller(self):

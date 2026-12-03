@@ -56,6 +56,7 @@ DEFAULTS = {
     "remind_minutes": 0,             # re-buzz a needs-you face this often until the case is tapped. 0 is off.
     "max_reminders": 3,
     "ack_text": "Got it",
+    "default_face_ttl": 120,     # done/excited/celebrate/grin/oooh stay this long when the caller omits ttl (firmware default is 20s)
     "ignore_sources": [],
     "silent_sources": [],            # shown on the face, never buzz
     "rules": [],                     # extra rules, checked before the built-in ones: {"match": "regex", "class": "done", "source": "optional"}
@@ -87,6 +88,17 @@ BUILTIN_RULES = [
     ("working", r"\b(starting|started|running|working on|in progress|drafting|syncing now|kicked off)\b"),
 ]
 DEFAULT_CLASS = "done"   # bots post when a job finishes, so an unmatched line means "finished"
+# Firmware keeps these for only 20 seconds unless a ttl is sent.
+SHORT_HOLD_STATES = {"done", "celebrate", "excited", "grin", "oooh"}
+
+def with_hold(msg, cfg):
+    """Give short-lived faces enough time to be seen, unless the caller set ttl."""
+    if "ttl" in msg or msg.get("state") not in SHORT_HOLD_STATES:
+        return msg
+    ttl = int(cfg.get("default_face_ttl") or 0)
+    if ttl > 0:
+        msg["ttl"] = ttl
+    return msg
 
 LINE_RE = re.compile(r"^\s*(\d{1,2}:\d{2}\s?[AaPp][Mm])\s{2,}(.+?)\s{2,}(.*\S)\s*$")
 
@@ -304,7 +316,7 @@ class Relay:
         buzz, why = self._buzz_ok(buzz, now_dt=now_dt)
         msg = {"state": c["state"], "text": face_text(source, text)}
         if buzz: msg["buzz"] = buzz
-        r = self.board.send(msg)
+        r = self.board.send(with_hold(msg, self.cfg))
         if buzz and r.get("ok"): self.throttle.note()
         log(f"face  [{cls}] {source}: {text} -> {c['state']}" + (f" + {buzz}" if buzz else "") + (f" (no buzz: {why})" if why else ""))
         with self.lock:
@@ -424,7 +436,7 @@ class Mcp:
                 if a["buzz"] not in BUZZES: raise ValueError("unknown buzz")
                 b, why = r._buzz_ok(a["buzz"], force=self.cfg["mcp"]["allow_unthrottled_buzz"])
                 if b: msg["buzz"] = b
-            res = r.board.send(msg)
+            res = r.board.send(with_hold(msg, self.cfg))
             if msg.get("buzz") and res.get("ok"): r.throttle.note()
             with r.lock:
                 r.last = {"class": None, "source": "mcp", "text": a.get("text"), "state": a["state"], "buzz": msg.get("buzz"),
