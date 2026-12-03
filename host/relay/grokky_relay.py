@@ -34,7 +34,7 @@ try:
 except ImportError:  # pragma: no cover
     ZoneInfo = None
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 STATES = ["idle", "thinking", "working", "waiting_on_you", "done", "error", "sleeping", "celebrate",
           "confused", "oooh", "smug", "stare", "grin", "nervous", "blank", "excited", "smirk"]
 MOTIONS = ["auto", "none", "whoosh", "slide", "shake", "bounce", "lean", "nod"]
@@ -67,6 +67,24 @@ DEFAULTS = {
         "working":   {"state": "working",        "buzz": None,     "priority": 1},
         "quiet":     {"state": "idle",           "buzz": None,     "priority": 0},
     },
+    "status_board": {                    # one face for every bot. Off unless "enabled" is true in relay.json
+        "enabled": False,
+        "rotate_seconds": 9,             # bots in the same tier take turns this often
+        "tick_seconds": 1,
+        "tap_check_seconds": 2,          # how often the board is asked for its last tap
+        "done_minutes": 5,
+        "working_minutes": 10,           # a working line with no update for this long counts as gone
+        "error_max_minutes": 60,         # an error stays until tapped, at most this long
+        "needs_you_max_minutes": 0,      # 0 means until tapped or the same bot posts again
+        "name_max": 10,                  # line 1 is the bot name, cut to this many characters
+        "names": {},                     # optional short names, {"GTM Delta Ops": "GTM"}
+        "face_ttl_seconds": 600,         # each face sent carries this ttl, so a stopped relay never leaves it stuck
+        "keepalive_seconds": 240,        # resend the face on screen this often
+        "forget_hours": 24,              # bots silent this long drop out of the idle summary
+        "dim_at_night": True,            # use the board brightness command during quiet hours
+        "day_brightness": 255,
+        "night_brightness": 35,
+    },
     "mcp": {
         "enabled": False,
         "bind": "127.0.0.1",
@@ -79,13 +97,18 @@ DEFAULTS = {
 
 # Built-in rules, first match wins. Checked against the status text, case-insensitive.
 BUILTIN_RULES = [
-    ("needs_you", r"\b(needs? (you|eric|your)|waiting (on|for) (you|eric)|your (ok|okay|call|go|yes|review|approval|input)"
+    ("needs_you", r"\b(needs? (you|eric|your)|needs? (a |an )?(look|review|reply|response|answer|decision|sign[- ]?off)"
+                  r"|needs? attention|(attention|review|input|reply) needed|please (review|look|check|confirm|approve|reply)"
+                  r"|awaiting (you|your|eric|approval|review|reply)"
+                  r"|waiting (on|for) (you|eric)|your (ok|okay|call|go|yes|review|approval|input)"
                   r"|approv\w*|sign[- ]?off|decide|decision|action needed|blocked|reply needed|ready for (you|review)"
                   r"|draft (card )?ready|say \"?(send|push) it)\b"),
     ("error", r"\b(fail(ed|ing|s|ure)?|errors?|errored|broken?|down|offline|declined|timed out|timeout"
-              r"|couldn'?t|can'?t|cannot|unable|crash(ed)?|stuck)\b"),
+              r"|couldn'?t|can'?t|cannot|unable|crash(ed)?|stuck|rejected|aborted|exception|denied|bounced|unreachable"
+              r"|not responding)\b"),
     ("quiet", r"\b(nothing new|no new|no changes?|no card moves|no-?op|all clear|in sync|nothing to do|no action|quiet)\b"),
-    ("working", r"\b(starting|started|running|working on|in progress|drafting|syncing now|kicked off)\b"),
+    ("working", r"\b(starting|started|running|working on|in progress|drafting|syncing now|kicked off|kicking off"
+                r"|underway|processing|building|deploying|uploading|generating|researching|now syncing)\b"),
 ]
 DEFAULT_CLASS = "done"   # bots post when a job finishes, so an unmatched line means "finished"
 # Firmware keeps these for only 20 seconds unless a ttl is sent.
@@ -293,6 +316,7 @@ class Relay:
         self.last = None             # what we last put on the face, for get_state
         self.waiting = None          # {"since_uptime": n, "reminders": k, "next_at": t} while a needs-you face waits
         self.last_event_key = None
+        self.sb = StatusBoard(self) if cfg.get("status_board", {}).get("enabled") else None
 
     def _buzz_ok(self, buzz, force=False, now_dt=None):
         if not buzz:
@@ -304,6 +328,8 @@ class Relay:
 
     def show(self, source, text, cls, origin="deskboard", now_dt=None):
         """Put one classified status on the face, with its buzz when the limits allow."""
+        if self.sb:
+            return self.sb.update(source, text, cls, origin=origin, now_dt=now_dt)
         c = self.cfg["classes"].get(cls) or self.cfg["classes"][DEFAULT_CLASS]
         quiet_night = in_quiet_hours(self.cfg, now_dt)
         if cls == "quiet" and not self.cfg["show_quiet"]:
@@ -335,6 +361,14 @@ class Relay:
         self.prev = list(items)
         if not fresh:
             return None
+        if self.sb:                                  # every new line lands in the table, oldest first
+            res = None
+            for line in reversed(fresh):
+                stamp, src, txt = parse_line(line)
+                if src in self.cfg["ignore_sources"]:
+                    continue
+                res = self.sb.update(src, txt, classify(src, txt, self.cfg), stamp=stamp, now_dt=now_dt)
+            return res
         parsed = []
         for i, line in enumerate(fresh):           # fresh is newest first
             _, src, txt = parse_line(line)
@@ -385,15 +419,213 @@ class Relay:
 
     def run(self, stop):
         backoff = self.cfg["poll_seconds"]
+        if self.sb:
+            threading.Thread(target=self.sb.run, args=(stop,), name="board", daemon=True).start()
         while not stop.is_set():
             try:
                 self.poll_once()
-                self.check_ack_and_remind()
+                if not self.sb: self.check_ack_and_remind()
                 backoff = self.cfg["poll_seconds"]
             except Exception as e:  # keep going, the board or Deskboard may be restarting
                 log(f"warn  {e}")
                 backoff = min(backoff * 2, 300)
             stop.wait(backoff)
+
+
+# ------------------------------------------------------------------ status board (one face for every bot)
+TIER_RANK = {"idle": 0, "done": 1, "working": 2, "error": 3, "needs_you": 4}
+TIER_FACE = {"idle": "idle", "done": "done", "working": "working", "error": "error", "needs_you": "waiting_on_you"}
+FACE_TIER = {"waiting_on_you": "needs_you", "error": "error", "working": "working", "thinking": "working",
+             "idle": "idle", "sleeping": "idle"}          # every other face counts as done
+TAP_EVENTS = ("tap", "double_tap", "boot_short")
+
+
+class StatusBoard:
+    """The latest status per bot, and what the one face shows.
+
+    Priority is needs_you > error > working > done > idle. Bots in the top tier take turns every
+    rotate_seconds. A bot buzzes only when it moves up a tier that is on screen. A tap acknowledges the
+    needs-you or error face on screen. With nothing active the face shows a short summary."""
+
+    def __init__(self, relay):
+        self.r, self.cfg, self.sb = relay, relay.cfg, relay.cfg["status_board"]
+        self.clock = relay.clock
+        self.bots = {}
+        self.lock = threading.RLock()
+        self.shown, self.shown_at = None, 0.0
+        self.rot_i, self.rot_at = 0, 0.0
+        self.hold_until = 0.0
+        self.tap_key, self.tap_seen, self.tap_at = None, False, -1e9
+        self.last_up = None
+        self.brightness = None
+
+    def short(self, source):
+        s = " ".join(str(source or "").split()) or "Bot"
+        s = (self.sb.get("names") or {}).get(s, s)
+        return s[: int(self.sb["name_max"])].rstrip()
+
+    def stamp(self):
+        tz = ZoneInfo(self.cfg["timezone"]) if ZoneInfo else None
+        return datetime.now(tz).strftime("%I:%M %p").lstrip("0")
+
+    def tier_of(self, e, now):
+        if not e or e.get("acked") or (e.get("expires") and now >= e["expires"]):
+            return "idle"
+        return e["tier"]
+
+    def life(self, tier):
+        m = {"done": self.sb["done_minutes"], "working": self.sb["working_minutes"],
+             "error": self.sb["error_max_minutes"], "needs_you": self.sb["needs_you_max_minutes"]}.get(tier) or 0
+        return m * 60
+
+    def active(self, now):
+        return [e for e in self.bots.values() if self.tier_of(e, now) != "idle"]
+
+    def top_tier(self, now):
+        tiers = [self.tier_of(e, now) for e in self.active(now)]
+        return max(tiers, key=TIER_RANK.get) if tiers else "idle"
+
+    def summary(self, now):
+        keep = self.sb["forget_hours"] * 3600
+        seen = [e for e in self.bots.values() if not keep or now - e["seen"] < keep]
+        if not seen:
+            return ""
+        last = max(seen, key=lambda e: e["seen"])
+        return f"{len(seen)} bot{'s' if len(seen) != 1 else ''} quiet\nlast {last['name']} {last['stamp']}"
+
+    def update(self, source, text, cls, origin="deskboard", state=None, progress=None, ttl=None,
+               buzz=None, motion=None, stamp=None, now_dt=None):
+        name = self.short(source)
+        tier = "idle" if cls == "quiet" else (cls if cls in TIER_RANK else "done")
+        text = " ".join(str(text or "").split())
+        with self.lock:
+            now = self.clock()
+            old = self.bots.get(name)
+            old_tier = self.tier_of(old, now)
+            if cls == "quiet" and old_tier in ("needs_you", "error"):
+                old["seen"], old["stamp"] = now, stamp or self.stamp()   # a heartbeat never clears a face that waits for Eric
+                log(f"board [quiet] {name}: {text} (keeps {old_tier})")
+                return {"ok": True, "tier": old_tier, "kept": True}
+            life = int(ttl) if ttl else self.life(tier)
+            self.bots[name] = {"name": name, "tier": tier, "state": state or TIER_FACE[tier], "text": text,
+                               "progress": progress, "motion": motion, "at": now, "seen": now,
+                               "stamp": stamp or self.stamp(), "acked": False, "origin": origin,
+                               "expires": now + life if life and tier != "idle" else None}
+            top = self.top_tier(now)
+            on_top = tier != "idle" and tier == top
+            want, why = None, None
+            if on_top and TIER_RANK[tier] > TIER_RANK[old_tier]:
+                pattern = buzz or (self.cfg["classes"].get(tier) or {}).get("buzz")
+                if pattern and source not in self.cfg["silent_sources"]:
+                    want, why = self.r._buzz_ok(pattern, now_dt=now_dt)
+            res = self.render(focus=name if on_top else None, buzz=want, force=on_top)
+            log(f"board [{tier}] {name}: {text}" + (f" + {want}" if want else "") + (f" (no buzz: {why})" if why else ""))
+            return {"ok": bool((res or {"ok": True}).get("ok")), "tier": tier, "on_screen": on_top,
+                    "buzz": want, "buzz_skipped": why}
+
+    def render(self, focus=None, buzz=None, force=False):
+        now = self.clock()
+        if now < self.hold_until and not (focus or buzz):
+            return None
+        a = self.active(now)
+        if not a:
+            text = self.summary(now)
+            key, msg, e = ("idle", text), ({"state": "idle", "text": text} if text else {"state": "idle"}), None
+        else:
+            top = self.top_tier(now)
+            group = sorted((x for x in a if self.tier_of(x, now) == top), key=lambda x: x["name"].lower())
+            names = [x["name"] for x in group]
+            if focus in names:
+                self.rot_i, self.rot_at = names.index(focus), now
+            elif now - self.rot_at >= self.sb["rotate_seconds"]:
+                self.rot_i, self.rot_at = self.rot_i + 1, now
+            self.rot_i %= len(group)
+            e = group[self.rot_i]
+            msg = {"state": e["state"], "text": f"{e['name']}\n{e['text']}" if e["text"] else e["name"],
+                   "ttl": int(self.sb["face_ttl_seconds"])}
+            if e.get("progress") is not None: msg["progress"] = e["progress"]
+            if focus == e["name"] and e.get("motion"): msg["motion"] = e["motion"]
+            key = ("bot", e["name"], e["state"], e["text"], e.get("progress"))
+        if buzz: msg["buzz"] = buzz
+        stale = key[0] != "idle" and now - self.shown_at >= self.sb["keepalive_seconds"]
+        if not (force or buzz or key != self.shown or stale):
+            return None
+        r = self.r.board.send(msg) or {}
+        if buzz and r.get("ok"): self.r.throttle.note()
+        self.shown, self.shown_at = key, now
+        with self.r.lock:
+            self.r.last = {"class": e["tier"] if e else "idle", "source": e["name"] if e else "summary",
+                           "text": msg.get("text"), "state": msg["state"], "buzz": buzz, "origin": "status_board",
+                           "at": datetime.now().isoformat(timespec="seconds")}
+        return r
+
+    def check_taps(self):
+        st = self.r.board.status() or {}
+        up, ev, age = st.get("uptime_s"), st.get("last_event"), st.get("last_event_age_s")
+        if up is None:
+            return
+        if self.last_up is not None and up < self.last_up:      # the board restarted: repaint and set the light again
+            self.shown, self.brightness, self.tap_key, self.tap_seen = None, None, None, False
+        self.last_up = up
+        key = (ev, up - age) if ev in TAP_EVENTS and age is not None else None
+        same = key and self.tap_key and key[0] == self.tap_key[0] and abs(key[1] - self.tap_key[1]) <= 1
+        if not self.tap_seen:                                     # the first look only learns the last old tap
+            self.tap_key, self.tap_seen = key, True
+            return
+        if not key or same:
+            return
+        self.tap_key = key
+        self.on_tap(ev)
+
+    def on_tap(self, ev):
+        now = self.clock()
+        cur = self.shown
+        if cur and cur[0] == "bot":
+            e = self.bots.get(cur[1])
+            if e and self.tier_of(e, now) in ("needs_you", "error"):
+                e["acked"] = True
+                self.r.board.send({"state": "done", "text": f"{e['name']}\n{self.cfg['ack_text']}", "ttl": 5})
+                self.shown, self.shown_at, self.hold_until = ("ack", e["name"]), now, now + 4
+                log(f"ack   tap cleared {e['name']} ({e['tier']})")
+                return
+        # any other tap woke the board or played its own double-tap face, so repaint shortly
+        self.shown, self.hold_until = None, now + (3 if ev == "double_tap" else 0)
+
+    def check_brightness(self, now_dt=None):
+        if not self.sb.get("dim_at_night"):
+            return
+        want = int(self.sb["night_brightness"] if in_quiet_hours(self.cfg, now_dt) else self.sb["day_brightness"])
+        if want != self.brightness:
+            r = self.r.board.send({"cmd": "brightness", "value": want}) or {}
+            if r.get("ok"):
+                self.brightness = want
+                log(f"light brightness {want}")
+
+    def tick(self, now_dt=None):
+        with self.lock:
+            now = self.clock()
+            if now - self.tap_at >= self.sb["tap_check_seconds"]:
+                self.tap_at = now
+                self.check_taps()
+            self.check_brightness(now_dt)
+            self.render()
+
+    def run(self, stop):
+        while not stop.is_set():
+            try:
+                self.tick()
+            except Exception as e:  # the board may be rebooting or off Wi-Fi
+                log(f"warn  board: {e}")
+                stop.wait(5)
+            stop.wait(self.sb["tick_seconds"])
+
+    def snapshot(self):
+        with self.lock:
+            now = self.clock()
+            return {"on_screen": list(self.shown) if self.shown else None,
+                    "bots": [{"name": e["name"], "tier": self.tier_of(e, now), "posted": e["tier"], "text": e["text"],
+                              "stamp": e["stamp"], "age_s": int(now - e["at"])}
+                             for e in sorted(self.bots.values(), key=lambda x: -x["at"])]}
 
 
 # ------------------------------------------------------------------ MCP server (streamable HTTP, JSON responses)
@@ -406,7 +638,8 @@ TOOLS = [
          "progress": {"type": "integer", "minimum": 0, "maximum": 100},
          "ttl": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "seconds before the face falls back to idle"},
          "motion": {"type": "string", "enum": MOTIONS},
-         "buzz": {"type": "string", "enum": BUZZES, "description": "subject to quiet hours and buzz limits"}},
+         "buzz": {"type": "string", "enum": BUZZES, "description": "subject to quiet hours and buzz limits"},
+         "source": {"type": "string", "maxLength": 24, "description": "your short bot name, shown on line 1"}},
          "required": ["state"], "additionalProperties": False}},
     {"name": "post_status", "description": "Report a bot status line, the same kind bots post to the Deskboard Bot status tile. Grokky picks the face and buzz from the words (needs you, failed, done, nothing new). Plain text, no secrets, links or private mail.",
      "inputSchema": {"type": "object", "properties": {
@@ -428,6 +661,12 @@ class Mcp:
         r = self.relay
         if name == "set_face":
             if a.get("state") not in STATES: raise ValueError("unknown state")
+            if a.get("buzz") and a["buzz"] not in BUZZES: raise ValueError("unknown buzz")
+            if r.sb:                                 # one table for every bot, so nobody clobbers a waiting face
+                st = a["state"]
+                return {"board": r.sb.update(a.get("source") or "Bot", a.get("text") or "", FACE_TIER.get(st, "done"),
+                                             origin="mcp", state=st, progress=a.get("progress"), ttl=a.get("ttl"),
+                                             buzz=a.get("buzz"), motion=a.get("motion"))}
             msg = {"state": a["state"]}
             for k in ("text", "progress", "ttl", "motion"):
                 if a.get(k) is not None: msg[k] = a[k]
@@ -466,8 +705,11 @@ class Mcp:
             st = r.board.status()
             keep = {k: st.get(k) for k in ("ok", "state", "text", "progress", "v", "uptime_s", "buzz", "last_event", "last_event_age_s") if k in st}
             with r.lock:
-                return {"board": keep, "last_shown": r.last, "waiting_for_tap": bool(r.waiting),
-                        "quiet_hours": in_quiet_hours(self.cfg), "buzzes_left_this_hour": r.throttle.left_this_hour()}
+                out = {"board": keep, "last_shown": r.last, "waiting_for_tap": bool(r.waiting),
+                       "quiet_hours": in_quiet_hours(self.cfg), "buzzes_left_this_hour": r.throttle.left_this_hour()}
+            if r.sb:
+                out["status_board"] = r.sb.snapshot()
+            return out
         raise KeyError(name)
 
     def rpc(self, req):
@@ -579,7 +821,8 @@ def main(argv=None):
     import signal
     for s in (signal.SIGINT, signal.SIGTERM):
         signal.signal(s, lambda *_: stop.set())
-    log(f"grokky relay {VERSION}, tile {cfg['tile']} every {cfg['poll_seconds']}s, quiet hours {cfg['quiet_hours'] or 'off'}")
+    log(f"grokky relay {VERSION}, tile {cfg['tile']} every {cfg['poll_seconds']}s, quiet hours {cfg['quiet_hours'] or 'off'}"
+        + (", status board on" if relay.sb else ""))
     relay.run(stop)
     return 0
 
