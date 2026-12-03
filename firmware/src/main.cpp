@@ -22,6 +22,9 @@
 #include <Preferences.h>
 #include "board_pins.h"
 #include "config.h"
+#ifdef BUZZ_DEBUG
+#include "soc/gpio_struct.h"
+#endif
 #include "face_style.h"
 #include "face_render.h"
 #include "timing.h"
@@ -29,9 +32,9 @@
 #include "buzz_patterns.h"
 
 #ifdef GROKFACE_BEEP_DIAG
-#define FW_VERSION "0.3.3-diag"
+#define FW_VERSION "0.3.4-diag"
 #else
-#define FW_VERSION "0.3.3"
+#define FW_VERSION "0.3.4"
 #endif
 
 GFXcanvas16 *cv = nullptr;
@@ -623,6 +626,10 @@ static void buzzHw(uint16_t hz) {
   uint32_t d = buzzDuty(bzVolume);
   if (hz && d) { LEDC_FREQ(PIN_BUZZER, BZ_CH, hz, 10); LEDC_DUTY(PIN_BUZZER, BZ_CH, d); }
   else LEDC_DUTY(PIN_BUZZER, BZ_CH, 0);
+#ifdef BUZZ_DEBUG
+  if (hz) delay(30);
+  if (hz) Serial.printf("{\"buzz_hw\":{\"hz\":%u,\"duty\":%u,\"vol\":%d,\"rd_duty\":%u,\"rd_freq\":%u,\"sel\":%u}}\n", hz, (unsigned)d, (int)bzVolume, (unsigned)ledcRead(BZ_CH), (unsigned)ledcReadFreq(BZ_CH), (unsigned)GPIO.func_out_sel_cfg[PIN_BUZZER].func_sel);
+#endif
 #if PIN_HAPTIC >= 0
   LEDC_DUTY(PIN_HAPTIC, HAPTIC_CH, (hz && bzHaptic) ? HAPTIC_DUTY : 0);
 #endif
@@ -644,7 +651,7 @@ static void buzzTask(void *) {
 }
 
 static void buzzInit() {
-  prefs.begin("gfbuzz", true);
+  prefs.begin("gfbuzz", false);                 // read-write so a board that never saved a volume creates the namespace instead of logging NOT_FOUND
   bzVolume = constrain((int)prefs.getInt("vol", BUZZ_VOLUME_DEFAULT), 0, 100);
   bzHaptic = prefs.getBool("haptic", HAPTIC_DEFAULT_ON);
   prefs.end();

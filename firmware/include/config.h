@@ -57,7 +57,7 @@ static const int BRIGHTNESS_STEPS[] = {255, 170, 90, 35};
 #define SWEAT_PERIOD_S      2.2f                  // one sweat drop slides down per period
 
 // ---- Buzzer and vibration motor ----
-#define BUZZ_VOLUME_DEFAULT 60                    // 0..100, saved on the board by {"cmd":"buzz_config","volume":N}
+#define BUZZ_VOLUME_DEFAULT 100                   // 0..100, saved on the board by {"cmd":"buzz_config","volume":N}. 100 is a 50% square wave, the loudest this buzzer gets. 60 was a 30% duty and could not be heard
 #define BUZZ_MAX_MS         2000                  // longest single tone a "buzz" command may ask for
 #define HAPTIC_PWM_HZ       20000                 // above hearing, so the motor does not whine
 #define HAPTIC_DUTY         255                   // 0..255 motor strength while a step plays

@@ -257,7 +257,7 @@ Patterns play in a small FreeRTOS task, so step timing does not wait on frame dr
 | `{"cmd":"buzz_config","volume":40,"haptic":true}` | volume 0 to 100 (0 mutes) and motor on or off, saved in NVS namespace `gfbuzz`. `wifi_forget` does not clear it |
 | `{"state":"done","text":"...","buzz":"chirp"}` | a face and a buzz in one message. Also works next to a motion |
 
-`ping` and `GET /status` report `"buzz":{"volume":60,"haptic":true,"haptic_hw":false,"ready":true}`. An unknown pattern replies `unknown_buzz`. Firmware older than 0.3.2 replies `unknown_cmd`.
+`ping` and `GET /status` report `"buzz":{"volume":100,"haptic":true,"haptic_hw":false,"ready":true}`. An unknown pattern replies `unknown_buzz`. Firmware older than 0.3.2 replies `unknown_cmd`.
 
 Volume sets the duty of the square wave, from silent up to 50 percent, where a passive buzzer is loudest. The buzzer is loudest near 2.7 kHz.
 
@@ -281,3 +281,12 @@ After flashing 0.3.2 the board reported `"imu":false,"imu_who":255`, and taps an
 0.3.3 clocks the I2C bus free and sends a STOP before starting, soft resets the sensor (register 0x60, value 0xB0) when it does not answer, and keeps asking every 200 ms for ten tries and then every 5 s. `ping` reports `imu_tries`, which is 1 on a normal boot.
 
 The same release lets Arduino core 3 and newer pick a free LEDC channel for the buzzer. On those cores the backlight already holds channel 0, and 0.3.2 put the buzzer on the same channel. The Mac builds with core 2, where the backlight sits on channel 7, so that board was not affected.
+
+### 0.3.4 buzzer default volume
+
+On the first 0.3.3 board the buzzer never made a sound over Wi-Fi or USB, although every command was acknowledged. The hardware was fine. A diagnostic build (`pio run -e diag -t upload`) played the same pin with bit-bang and LEDC at 50 percent duty and both were audible. Reading the LEDC registers 30 ms after a normal buzz (`pio run -e buzzdebug -t upload`) showed the right pin routing (signal 73, channel 0), frequency and duty, so the normal path drives the tone correctly.
+
+The difference was the volume. The board had never saved a volume, so every boot used the default of 60, which is a 30 percent duty cycle. The buzzer is loudest at 50 percent, and at 30 percent through its driver it could not be heard. The default is now 100 (50 percent duty). The saved-volume lookup also opens the `gfbuzz` namespace read-write, so a board that never saved a volume no longer logs `nvs_open failed: NOT_FOUND` at boot. A volume saved with `buzz_config` still wins. Quiet one-liner for a quieter desk: `./grokface buzz volume 70`.
+
+Build flags: `-D GROKFACE_BEEP_DIAG` (env `diag`) plays five labelled beep phases at boot and on `{"cmd":"beep_diag"}`. `-D BUZZ_DEBUG` (env `buzzdebug`) prints the LEDC readout for every tone step. The default env has neither.
+
