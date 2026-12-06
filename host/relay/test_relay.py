@@ -444,5 +444,30 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(r["result"]["structuredContent"]["board"]["v"], "0.3.2")
 
 
+class McpOnly(unittest.TestCase):
+    def test_env_off_clears_deskboard(self):
+        c = gr.load_config(path="/nonexistent", env={"GROKKY_DESKBOARD_URL": "off"})
+        self.assertEqual(c["deskboard_url"], "")
+
+    def test_post_status_goes_straight_to_the_face(self):
+        b, d = FakeBoard(), FakeDesk()
+        r = gr.Relay(cfg(deskboard_url="", quiet_hours="", min_buzz_gap_seconds=0), b, d)
+        out = gr.Mcp(r).rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                             "params": {"name": "post_status", "arguments": {"source": "Scout", "text": "Deploy failed"}}})
+        res = out["result"]["structuredContent"]
+        self.assertEqual(res["posted"], "grokky"); self.assertEqual(res["class"], "error")
+        self.assertEqual(d.posts, [])
+        self.assertEqual(b.sent[-1]["state"], "error")
+
+    def test_run_skips_polling(self):
+        import threading
+        d = FakeDesk(); d.items = lambda: (_ for _ in ()).throw(AssertionError("polled"))
+        r = gr.Relay(cfg(deskboard_url=""), FakeBoard(), d)
+        stop = threading.Event()
+        th = threading.Thread(target=r.run, args=(stop,)); th.start()
+        time.sleep(0.2); stop.set(); th.join(2)
+        self.assertFalse(th.is_alive())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
