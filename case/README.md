@@ -1,5 +1,7 @@
 # Case
 
+Printing and assembly, with renders, are in the build guide at [docs/02-print-the-case.md](../docs/02-print-the-case.md).
+
 A remix of "Working Macintosh Mini" by whosdadog (https://www.thingiverse.com/thing:7404989), licensed CC BY-NC-SA 4.0. Non-commercial use only. Credit whosdadog and share changes under the same license.
 
 The original STL files are not copied here. Download them from the Thingiverse page if you want to rebuild with the scripts.
