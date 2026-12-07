@@ -2,8 +2,8 @@
 """Grokky relay. Turns Grok Bot activity into faces and buzzes on Grokky McGrokface.
 
 One process, one path to the board:
-  * a poller reads the Deskboard "Bot status" tile, where Eric's bots post a line when a job
-    finishes, fails or needs him, and shows each new line on the face
+  * a poller reads the Deskboard "Bot status" tile, where your bots post a line when a job
+    finishes, fails or needs you, and shows each new line on the face
   * an optional MCP server (streamable HTTP) lets Grok Bot agents set a face, post a status,
     play a buzz or read the face
 
@@ -12,14 +12,14 @@ Python 3.9 or newer, standard library only.
 
   python3 grokky_relay.py                     run the poller (and the MCP server if enabled)
   python3 grokky_relay.py --once --dry-run    read the tile once and print what it would do
-  python3 grokky_relay.py --test-line "Christie|Need your OK on the draft reply"
+  python3 grokky_relay.py --test-line "Scout|Need your OK on the draft reply"
   python3 grokky_relay.py --print-config
 
 Settings come from a JSON file (default ~/.config/grokface/relay.json, see relay.example.json)
 and then these environment variables, which win:
   GROKFACE_HOST          board address, e.g. grokface.local or a LAN number address
   GROKFACE_TOKEN         board token, only if one was set in wifi setup
-  GROKKY_DESKBOARD_URL   Deskboard base URL, default http://127.0.0.1:8730
+  GROKKY_DESKBOARD_URL   Deskboard base URL, default http://127.0.0.1:8730. "off" means MCP only
   GROKKY_MCP_TOKEN       bearer token MCP clients must send. Setting it turns the MCP server on.
   GROKKY_MCP_BIND        address for the MCP server, default 127.0.0.1
   GROKKY_MCP_PORT        port for the MCP server, default 8788
@@ -34,7 +34,7 @@ try:
 except ImportError:  # pragma: no cover
     ZoneInfo = None
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 STATES = ["idle", "thinking", "working", "waiting_on_you", "done", "error", "sleeping", "celebrate",
           "confused", "oooh", "smug", "stare", "grin", "nervous", "blank", "excited", "smirk"]
 MOTIONS = ["auto", "none", "whoosh", "slide", "shake", "bounce", "lean", "nod"]
@@ -147,7 +147,8 @@ def load_config(path=None, env=None):
             cfg = deep_merge(cfg, json.load(f))
     if env.get("GROKFACE_HOST"): cfg["board_host"] = env["GROKFACE_HOST"]
     if env.get("GROKFACE_TOKEN"): cfg["board_token"] = env["GROKFACE_TOKEN"]
-    if env.get("GROKKY_DESKBOARD_URL"): cfg["deskboard_url"] = env["GROKKY_DESKBOARD_URL"]
+    if env.get("GROKKY_DESKBOARD_URL"):
+        cfg["deskboard_url"] = "" if env["GROKKY_DESKBOARD_URL"].strip().lower() == "off" else env["GROKKY_DESKBOARD_URL"]
     if env.get("GROKKY_MCP_TOKEN"): cfg["mcp"]["token"] = env["GROKKY_MCP_TOKEN"]; cfg["mcp"]["enabled"] = True
     if env.get("GROKKY_MCP_BIND"): cfg["mcp"]["bind"] = env["GROKKY_MCP_BIND"]
     if env.get("GROKKY_MCP_PORT"): cfg["mcp"]["port"] = int(env["GROKKY_MCP_PORT"])
@@ -421,6 +422,10 @@ class Relay:
         backoff = self.cfg["poll_seconds"]
         if self.sb:
             threading.Thread(target=self.sb.run, args=(stop,), name="board", daemon=True).start()
+        if not self.cfg.get("deskboard_url"):     # MCP only: no tile to read, the board thread and MCP do the work
+            log("start no deskboard_url, MCP only")
+            stop.wait()
+            return
         while not stop.is_set():
             try:
                 self.poll_once()
@@ -503,7 +508,7 @@ class StatusBoard:
             old = self.bots.get(name)
             old_tier = self.tier_of(old, now)
             if cls == "quiet" and old_tier in ("needs_you", "error"):
-                old["seen"], old["stamp"] = now, stamp or self.stamp()   # a heartbeat never clears a face that waits for Eric
+                old["seen"], old["stamp"] = now, stamp or self.stamp()   # a heartbeat never clears a face that waits for you
                 log(f"board [quiet] {name}: {text} (keeps {old_tier})")
                 return {"ok": True, "tier": old_tier, "kept": True}
             life = int(ttl) if ttl else self.life(tier)
@@ -631,7 +636,7 @@ class StatusBoard:
 # ------------------------------------------------------------------ MCP server (streamable HTTP, JSON responses)
 MCP_PROTOCOL = "2025-06-18"
 TOOLS = [
-    {"name": "set_face", "description": "Show a face on Grokky, Eric's desk status display. Optional short text (two lines fit), progress bar, motion and buzz.",
+    {"name": "set_face", "description": "Show a face on Grokky, the owner's desk status display. Optional short text (two lines fit), progress bar, motion and buzz.",
      "inputSchema": {"type": "object", "properties": {
          "state": {"type": "string", "enum": STATES},
          "text": {"type": "string", "maxLength": 120},
@@ -685,7 +690,7 @@ class Mcp:
             src = " ".join(str(a.get("source", "")).split())[:24]
             txt = " ".join(str(a.get("text", "")).split())[:120]
             if not src or not txt: raise ValueError("source and text are required")
-            if self.cfg["mcp"]["post_status_via_deskboard"]:
+            if self.cfg["mcp"]["post_status_via_deskboard"] and self.cfg.get("deskboard_url"):
                 try:
                     ok, _ = r.desk.post(src, txt)
                     if ok: return {"posted": "deskboard", "note": "Grokky shows it on the next poll"}
@@ -724,7 +729,7 @@ class Mcp:
             return ok({"protocolVersion": want if want in ("2025-06-18", "2025-03-26") else MCP_PROTOCOL,
                        "capabilities": {"tools": {"listChanged": False}},
                        "serverInfo": {"name": "grokky", "version": VERSION},
-                       "instructions": "Grokky McGrokface is Eric's desk status face. Use post_status when a job finishes, fails or needs Eric. Keep text short and plain, no secrets or links."})
+                       "instructions": "Grokky McGrokface is the owner's desk status face. Use post_status when a job finishes, fails or needs the owner. Keep text short and plain, no secrets or links."})
         if method == "ping":
             return ok({})
         if method == "tools/list":
@@ -811,6 +816,8 @@ def main(argv=None):
         print(json.dumps({"class": cls, "result": relay.show(src.strip(), txt.strip(), cls, origin="test")}))
         return 0
     if a.once:
+        if not cfg.get("deskboard_url"):
+            raise SystemExit("--once reads the Deskboard tile, and deskboard_url is empty")
         items = relay.desk.items()
         relay.prev = items[1:]                    # treat only the newest line as new
         r = relay.handle_items(items)

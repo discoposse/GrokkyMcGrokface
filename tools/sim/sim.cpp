@@ -22,7 +22,12 @@ struct Sim {
     if (changed && exitMotion == EX_SLIDEOUT) { exiting = true; exitState = state; exitStateSince = stateSince; exitStart = now; }
     stateSince = now; state = s;
     nLines = 0; lines[0][0] = lines[1][0] = 0;
-    if (text && *text) { strncpy(lines[0], text, 71); nLines = 1; }
+    if (text && *text) {                        // "\n" is a forced break, as in wrapText() on the board
+      const char *nl = strchr(text, '\n');
+      if (nl) { size_t n = (size_t)(nl - text) < 71 ? (size_t)(nl - text) : 71; strncpy(lines[0], text, n); lines[0][n] = 0;
+                strncpy(lines[1], nl + 1, 71); nLines = 2; }
+      else { strncpy(lines[0], text, 71); nLines = 1; }
+    }
     progress = prog;
     exitMotion = ex == EX_AUTO ? defaultExit(s) : ex;
     Motion m = mo == MO_AUTO ? defaultMotion(s) : mo;
@@ -100,6 +105,27 @@ int main(int argc, char **argv) {
     Step st[11];
     for (int i = 0; i < 11; i++) st[i] = {i * 2.6f, tour[i], nullptr, -1, MO_AUTO};
     run(dir, "tour_bateman", 11 * 2.6f, st, 11);
+  }
+  // status board mode, as the relay drives it: bot name on line 1, status on line 2 (docs/status/)
+  {
+    Step a[1] = {{0.0f, ST_WAITING, "Scout\nPR needs a look", -1, MO_AUTO}};   run(dir, "status_needs_you", 3.2f, a, 1);
+    Step b[1] = {{0.0f, ST_ERROR, "Builder\nDeploy failed", -1, MO_AUTO}};      run(dir, "status_error", 3.2f, b, 1);
+    Step c[1] = {{0.0f, ST_WORKING, "Scribe\nDrafting the post", 40, MO_AUTO}}; run(dir, "status_working", 3.2f, c, 1);
+    Step d[1] = {{0.0f, ST_DONE, "Scout\nRoundup posted", -1, MO_AUTO}};        run(dir, "status_done", 3.2f, d, 1);
+    Step e[1] = {{0.0f, ST_IDLE, "3 bots quiet\nlast Scout 9:26 AM", -1, MO_AUTO}}; run(dir, "status_idle", 3.2f, e, 1);
+    // two bots in the done tier take turns (every 9 s on the board, sped up here)
+    Step r[4] = {{0.0f, ST_DONE, "Scout\nRoundup posted", -1, MO_AUTO}, {2.4f, ST_DONE, "Scribe\nPost drafted", -1, MO_AUTO},
+                 {4.8f, ST_DONE, "Scout\nRoundup posted", -1, MO_AUTO}, {7.2f, ST_DONE, "Scribe\nPost drafted", -1, MO_AUTO}};
+    run(dir, "status_rotation", 9.6f, r, 4);
+    // a tap on a needs-you face: "Got it", then the board falls back to the next tier
+    Step t[3] = {{0.0f, ST_WAITING, "Scout\nPR needs a look", -1, MO_AUTO}, {2.4f, ST_DONE, "Scout\nGot it", -1, MO_AUTO},
+                 {5.0f, ST_WORKING, "Scribe\nDrafting the post", 40, MO_AUTO}};
+    run(dir, "status_tap_ack", 7.4f, t, 3);
+    // the whole ladder, most urgent first, then quiet
+    Step l[5] = {{0.0f, ST_WAITING, "Scout\nPR needs a look", -1, MO_AUTO}, {2.6f, ST_ERROR, "Builder\nDeploy failed", -1, MO_AUTO},
+                 {5.2f, ST_WORKING, "Scribe\nDrafting the post", 40, MO_AUTO}, {7.8f, ST_DONE, "Scout\nRoundup posted", -1, MO_AUTO},
+                 {10.6f, ST_IDLE, "3 bots quiet\nlast Scout 9:26 AM", -1, MO_AUTO}};
+    run(dir, "status_ladder", 13.2f, l, 5);
   }
   return 0;
 }
