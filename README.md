@@ -5,7 +5,7 @@
 <h1 align="center">Grokky McGrokface</h1>
 
 <p align="center">A desk face for your AI agents, living in a tiny 3D-printed Macintosh.<br>
-It looks busy while your bots work, worried when one needs you, and smug when a job ships.</p>
+It looks busy while your bots work, worried when one needs you, and smug when a job ships. A Pi relay can bring their updates to the display.</p>
 
 <p align="center">
   <a href="docs/README.md"><b>Build guide</b></a> ·
@@ -40,30 +40,57 @@ flowchart LR
 - **The relay** is one Python file on a Pi Zero 2 W. It runs the status board and an MCP server.
 - **Your agents** talk to the relay over MCP. Grok Bot connects directly, anything else through mcp-remote.
 
-## Shopping list
+## Requirements
 
-- Waveshare ESP32-S3-LCD-1.69, the version without touch. [Amazon](https://link.amazon/B06v1Vqt2) (affiliate link) or [Waveshare](https://www.waveshare.com/esp32-s3-lcd-1.69.htm)
-- UGREEN 90 degree USB-C adapter, 3 pack. [Amazon](https://link.amazon/B0dacsdOi) (affiliate link)
-- A short-boot USB-C data cable, a few M2 screws, one heat set insert and some filament
-- Optional, a Raspberry Pi Zero 2 W for the hub
+- Waveshare ESP32-S3-LCD-1.69 without touch and a short-boot USB-C data cable. Get the board from [Amazon](https://link.amazon/B06v1Vqt2) (affiliate link) or [Waveshare](https://www.waveshare.com/esp32-s3-lcd-1.69.htm).
+- A Mac with Git and Homebrew for the quick setup below. Homebrew installs Node.js and PlatformIO.
+- A 3D printer, filament, a few M2 screws, one heat set insert and a UGREEN 90 degree USB-C adapter (3 pack) for the case. [Amazon](https://link.amazon/B0dacsdOi) (affiliate link)
+- 2.4 GHz Wi-Fi to use the board over the network.
+- An optional Raspberry Pi Zero 2 W with Python 3.9 or newer for the relay. Use Tailscale to reach it from outside your home network.
 
 The Amazon links for the display board and the USB-C adapter above are affiliate links. As an Amazon Associate I earn from qualifying purchases, at no extra cost to you.
 
-Full list with sizes in [docs/01-parts.md](docs/01-parts.md).
+See the [full parts list and sizes](docs/01-parts.md).
 
-## Five minute taste
+## Setup
 
-Board on your desk, plugged into a Mac?
+Try the board over USB on a Mac in about five minutes. The first flash may take longer while PlatformIO downloads its tools.
+
+1. Clone the repo and open its folder in Terminal.
+
+   ```bash
+   git clone https://github.com/discoposse/GrokkyMcGrokface.git GrokkyMcGrokFace && cd GrokkyMcGrokFace
+   ```
+
+2. Install the tools and the host CLI dependencies.
+
+   ```bash
+   brew install node platformio && (cd host && npm install)
+   ```
+
+3. Plug in the board with the USB-C data cable. Flash it and try a face.
+
+   ```bash
+   (cd host && ./grokface flash && ./grokface excited "Hi!")
+   ```
+
+4. Follow the [build guide](docs/README.md) for the case, Wi-Fi, Pi hub, status board and agent setup.
+
+## Configuration
+
+- To set up Wi-Fi, keep the USB cable plugged in and run `(cd host && ./grokface wifi setup)` from the repo root. The CLI prompts for your network and password. See the [firmware guide](docs/04-firmware.md#put-it-on-wi-fi).
+- For the relay service, start with `host/relay/relay.env.example` for addresses and tokens and `host/relay/relay.example.json` for settings such as quiet hours. Follow the [relay guide](docs/07-relay.md#install) to set them up on the hub.
+
+## Tests
+
+Run these from the repo root. The firmware tests need `g++` or `clang++` with C++17 support. The host tests need the Node.js packages from setup and Python 3.9 or newer. They use a mock board and include the relay tests.
 
 ```bash
-git clone https://github.com/discoposse/GrokkyMcGrokface.git GrokkyMcGrokFace
-cd GrokkyMcGrokFace/host
-brew install node platformio && npm install
-./grokface flash
-./grokface excited "Hi!"
+firmware/test/run.sh
+host/test/run.sh
 ```
 
-Then follow the [build guide](docs/README.md) for the case, Wi-Fi, the Pi hub, the status board and your agents.
+To run only the relay tests, use `python3 host/relay/test_relay.py`.
 
 ## Repo layout
 
